@@ -9,3 +9,6 @@ demo/data/
 # The playground's datasets and indexes: made by playground/play.py
 playground/data/
 playground/work/
+# Compiled native extensions (built locally via tools/build_py.sh)
+*.so
+*.dylib

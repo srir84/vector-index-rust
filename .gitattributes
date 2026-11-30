@@ -1,0 +1,6 @@
+page/** linguist-documentation
+docs/** linguist-documentation
+validate/** linguist-generated
+diagrams/** linguist-generated
+playground/** linguist-documentation
+demo/** linguist-documentation

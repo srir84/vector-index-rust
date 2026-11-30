@@ -12,13 +12,11 @@ Type a question, and the page shows the 10 closest of GooAQ's 1.45 million Googl
 - **It runs on this machine only.** GooAQ's text may not be used for any commercial purpose.
 
 ## Run it
-1. **Make its environment** (Python 3.13). vindex is the package frozen in step 28 (kept in `validate/results/step28-package/`, its fingerprint as recorded), linked in, not rebuilt:
+1. **Make its environment** (Python 3.13) and build `vindex` from source (compiled binaries are not checked into git):
    ```sh
    uv venv demo/.venv --python 3.13
-   uv pip install --python demo/.venv/bin/python torch sentence-transformers pyarrow hnswlib==0.8.0
-   mkdir -p demo/.venv/frozen
-   ln -s "$PWD/validate/results/step28-package/vindex" demo/.venv/frozen/vindex
-   echo "$PWD/demo/.venv/frozen" > demo/.venv/lib/python3.13/site-packages/vindex-frozen.pth
+   uv pip install --python demo/.venv/bin/python numpy maturin torch sentence-transformers pyarrow hnswlib==0.8.0
+   VIRTUAL_ENV="$PWD/demo/.venv" demo/.venv/bin/maturin develop --release -m crates/vindex-py/Cargo.toml
    ```
 2. **Get GooAQ's text** into `demo/data/gooaq/` (Hugging Face's `sentence-transformers/gooaq`, its `pair` files) and its licence into `demo/data/gooaq-licence/` (from `allenai/gooaq` on GitHub).
 3. **Prepare the data** (about 70 minutes on an M3 Max, most of it turning 1,476,024 answers into numbers on the Apple GPU; it writes 14 GB to `demo/work/`):

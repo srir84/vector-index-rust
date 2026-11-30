@@ -1,5 +1,9 @@
 # vindex
 
+[![CI](https://github.com/srir84/vector-index-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/srir84/vector-index-rust/actions/workflows/ci.yml)
+[![Benchmarks](https://img.shields.io/badge/benchmarks-live%20results-blue)](https://srir84.github.io/vector-index-rust/page/results.html)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 **Fast "find similar" search for AI apps, in Rust and Python, tuned for Apple silicon Macs.**
 
 AI models turn text, photos and other data into lists of numbers (vectors), where similar things get similar numbers. Finding the vectors closest to a question is how a chatbot looks up documents, how a photo app finds "dog on a beach", and how a shop picks "more like this". Doing that in a fraction of a millisecond over millions of items, without comparing against every one, is the job of a *vector index*.
@@ -75,6 +79,12 @@ idx.save("my_index")
 - **It fits itself:** while building, it tries a few settings on a sample of your data and keeps the fastest.
 
 None of these parts is new on its own. The work is in combining them, the self-tuning and self-checking, and a fast ARM implementation. [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) names the published work each part builds on, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds) measures what each adds, and [DESIGN.md](DESIGN.md) goes deeper.
+
+**Start reading the Rust core at:**
+- [`crates/vindex/src/codes.rs`](crates/vindex/src/codes.rs) — 8-bit and 4-bit quantized vector packing and ARM NEON SIMD scoring
+- [`crates/vindex/src/effort.rs`](crates/vindex/src/effort.rs) — learned per-query early-stopping table for accuracy-targeted search
+- [`crates/vindex/src/qlinks.rs`](crates/vindex/src/qlinks.rs) — automatic detection and linking for out-of-distribution queries (text → image, attention heads)
+- [`crates/vindex/src/search.rs`](crates/vindex/src/search.rs) — Vamana graph walk and 4-wide pipelined candidate scoring (`score.rs`)
 
 ## Is it for you?
 **A good fit:**
