@@ -1,10 +1,14 @@
 # vindex
 
 [![CI](https://github.com/srir84/vector-index-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/srir84/vector-index-rust/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/srir84/vector-index-rust)](https://github.com/srir84/vector-index-rust/releases)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live%20results-blue)](https://srir84.github.io/vector-index-rust/page/results.html)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**Fast "find similar" search for AI apps, in Rust and Python, tuned for Apple silicon Macs.**
+**Self-tuning vector search in Rust (ARM NEON SIMD) + Python — 1.12×–2.08× faster than ScaNN, Faiss, Glass, and RoarGraph on 9/13 public VIBE datasets.**
+
+![vindex against the fastest other index tried, on 13 public datasets](diagrams/benchmark.png)
+<sub>Single-core QPS at 95% recall@10 on an Apple M3 Max across 13 VIBE datasets (188k–1.45M vectors). Full charts & caveats: <a href="https://srir84.github.io/vector-index-rust/page/results.html">live benchmark dashboard</a>.</sub>
 
 AI models turn text, photos and other data into lists of numbers (vectors), where similar things get similar numbers. Finding the vectors closest to a question is how a chatbot looks up documents, how a photo app finds "dog on a beach", and how a shop picks "more like this". Doing that in a fraction of a millisecond over millions of items, without comparing against every one, is the job of a *vector index*.
 
@@ -18,8 +22,6 @@ vindex is a vector index that tunes itself. Finding every true match means compa
 - **Checked in the open:** scripts recompute the benchmark tables, the write-up and the results page from the raw results files, and the whole history, including the misses, is in the repo.
 
 ## How fast is it?
-
-![vindex against the fastest other index tried, on 13 public datasets](diagrams/benchmark.png)
 
 Queries per second on one core of an Apple M3 Max, finding 95% of each question's true 10 closest items (recall@10), on 13 public datasets of 187,843 to 1.45 million items:
 - **Faster on 9:** 1.12× to 2.08× the fastest other index tried.
