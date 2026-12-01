@@ -1,0 +1,64 @@
+# Build and attach prebuilt Python wheels to GitHub Releases on version tags (e.g. v0.1.0).
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  wheels:
+    name: Build wheel (${{ matrix.os }}, py${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python: ["3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust nightly (rust-toolchain.toml)
+        run: rustup toolchain install nightly-2026-07-14 --profile minimal
+      - uses: astral-sh/setup-uv@v6
+      - name: Build and smoke-test wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv venv --python "${{ matrix.python }}" .venv
+          uv pip install --python .venv numpy maturin
+          mkdir -p dist
+          compat_flag=""
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            compat_flag="--compatibility linux"
+          fi
+          .venv/bin/maturin build --release -m crates/vindex-py/Cargo.toml \
+            -i .venv/bin/python -o dist $compat_flag
+          uv pip install --python .venv dist/*.whl
+          .venv/bin/python -I -c "import vindex; print('verified wheel:', vindex.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/*.whl
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Compute SHA-256 checksums
+        run: (cd dist && sha256sum *.whl > SHA256SUMS.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/SHA256SUMS.txt

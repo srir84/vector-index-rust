@@ -35,11 +35,17 @@ The others include Google's ScaNN, Meta's Faiss (HNSW, HNSW-SQ8 and IVF-PQ), and
 - **Only one dataset was untouched until the end.** GloVe-100 was kept out until the code was frozen, and vindex came third on it. Eight others were each held back for one round, and test queries measured progress between rounds, though they never picked vindex's settings.
 
 ## Try it in 5 minutes
-Needs a Mac with Apple silicon, [rustup](https://rustup.rs) and [uv](https://docs.astral.sh/uv/). It builds from source (version 0.1.0, not on PyPI); the first build downloads the Rust version the project pins.
 
+**Just want to verify the Rust core (10 seconds, macOS or Linux, no data downloads)?**
 ```sh
 git clone https://github.com/srir84/vector-index-rust.git
 cd vector-index-rust
+cargo test --release -p vindex
+```
+
+**Run the Python package and interactive browser playground** (macOS Apple silicon or Linux; requires [rustup](https://rustup.rs) and [uv](https://docs.astral.sh/uv/); the first build downloads the pinned Rust toolchain):
+
+```sh
 uv venv --python 3.13 .venv
 uv pip install --python .venv numpy maturin h5py
 tools/build_py.sh                                    # prints "vindex 0.1.0 built and loads"
@@ -72,11 +78,20 @@ idx.save("my_index")
 [docs/GUIDE.md](docs/GUIDE.md) covers the rest: changes, keeping the full vectors on SSD, threads, the settings, use from Rust, and how to check the results yourself.
 
 ## How it works, in plain words
+
+![vindex build and search pipeline](diagrams/ARCHITECTURE-d1-5b705811.png)
+
 - **A map of neighbours:** each item links to a few similar items (a Vamana graph, as in DiskANN). A search walks the links toward the question.
 - **Small copies first:** the walk compares compressed copies of the vectors (8 or 4 bits per number), then re-checks the best few with the full numbers.
 - **Effort per question:** easy questions stop early and hard ones search longer, using a table learned from sample questions.
-- **Shortcuts for unusual questions:** when questions look unlike the items (text searching photos), it links items that sample questions found together, as RoarGraph does.
+- **Shortcuts for unusual questions:** when questions look unlike the items (text searching photos, or chatbot attention heads), it links items that sample questions found together, as RoarGraph does.
 - **It fits itself:** while building, it tries a few settings on a sample of your data and keeps the fastest.
+
+**What moved the needle most** (measured ablations at full size, 95% recall@10, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds)):
+- **Quantized 4/8-bit walk vs. float32:** 2.6× faster on GooAQ, 2.3× on LAION (`0.38×` and `0.44×` without codes)
+- **OOD question links:** **33×** faster on Llama attention vectors (`0.03×` without them)
+- **Popular-node extra links:** 2.4× faster on Llama (`0.42×` without them)
+- **Learned per-query stopping table:** 1.28× faster on GloVe (`0.78×` with a fixed list size)
 
 None of these parts is new on its own. The work is in combining them, the self-tuning and self-checking, and a fast ARM implementation. [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) names the published work each part builds on, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds) measures what each adds, and [DESIGN.md](DESIGN.md) goes deeper.
 
@@ -85,6 +100,16 @@ None of these parts is new on its own. The work is in combining them, the self-t
 - [`crates/vindex/src/effort.rs`](crates/vindex/src/effort.rs) — learned per-query early-stopping table for accuracy-targeted search
 - [`crates/vindex/src/qlinks.rs`](crates/vindex/src/qlinks.rs) — automatic detection and linking for out-of-distribution queries (text → image, attention heads)
 - [`crates/vindex/src/search.rs`](crates/vindex/src/search.rs) — Vamana graph walk and 4-wide pipelined candidate scoring (`score.rs`)
+
+### Repository layout
+```text
+crates/vindex/      core Rust index library (no Python dependency)
+crates/vindex-py/   thin PyO3 + maturin Python bindings
+playground/         interactive browser UI & single-command dataset runner
+demo/               semantic search demo over 1.45M GooAQ answers
+page/               published GitHub Pages benchmark dashboard
+validate/ tools/    reproducible validation checks & report/chart generators
+```
 
 ## Is it for you?
 **A good fit:**
