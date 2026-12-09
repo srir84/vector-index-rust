@@ -167,6 +167,10 @@ def test_day_zero_quickstart_1d_search_and_adapt_queries(data, tmp_path):
     ids_ssd, _, _ = loaded.search(q[0], k=10, target=0.95)
     assert (ids_ssd == found[0]).all()
 
+    # Unbuilt index stats() must not panic
+    empty = vindex.Index(16, "cos")
+    assert empty.stats()["items"] == 0
+
     # Research/debug helpers are excluded from default public builds
     assert not hasattr(vindex, "debug_distances")
     assert not hasattr(idx, "build_buckets")

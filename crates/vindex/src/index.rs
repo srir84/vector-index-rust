@@ -1776,9 +1776,13 @@ impl Index {
         let no_in = alive.iter().filter(|&&u| indeg[u] == 0 && u as u32 != self.start).count();
         // reachable from the start
         let mut seen = vec![false; self.graph.capacity()];
-        let mut stack = vec![self.start];
-        if n > 0 {
+        let mut stack = Vec::new();
+        if !alive.is_empty()
+            && (self.start as usize) < self.graph.capacity()
+            && self.graph.is_alive(self.start as usize)
+        {
             seen[self.start as usize] = true;
+            stack.push(self.start);
         }
         while let Some(u) = stack.pop() {
             for &v in self.graph.links(u as usize) {
