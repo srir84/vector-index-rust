@@ -28,6 +28,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/srir84/vector-index-rust"
 Repository = "https://github.com/srir84/vector-index-rust"
+Documentation = "https://github.com/srir84/vector-index-rust/blob/main/docs/GUIDE.md"
+Changelog = "https://github.com/srir84/vector-index-rust/blob/main/CHANGELOG.md"
 Issues = "https://github.com/srir84/vector-index-rust/issues"
 
 [tool.maturin]

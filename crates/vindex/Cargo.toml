@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/vindex"
 readme = "../../README.md"
 keywords = ["vector-search", "ann", "vamana", "mips", "simd"]
 categories = ["algorithms", "database-implementations", "science"]

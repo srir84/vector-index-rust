@@ -5,11 +5,11 @@
 [![crates.io](https://img.shields.io/crates/v/vindex)](https://crates.io/crates/vindex)
 [![Release](https://img.shields.io/github/v/release/srir84/vector-index-rust)](https://github.com/srir84/vector-index-rust/releases)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live%20results-blue)](https://srir84.github.io/vector-index-rust/page/results.html)
-[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/srir84/vector-index-rust/blob/main/LICENSE)
 
 **Self-tuning vector search in Rust (ARM NEON/SDOT + x86_64 AVX2/AVX-512/VNNI) + Python — 1.12×–2.08× faster than ScaNN, Faiss, Glass, and RoarGraph on 9/13 public VIBE datasets.**
 
-![vindex against the fastest other index tried, on 13 public datasets](diagrams/benchmark.png)
+![vindex against the fastest other index tried, on 13 public datasets](https://raw.githubusercontent.com/srir84/vector-index-rust/main/diagrams/benchmark.png)
 <sub>Single-core QPS at 95% recall@10 on an Apple M3 Max across 13 VIBE datasets (188k–1.45M vectors). Full charts & caveats: <a href="https://srir84.github.io/vector-index-rust/page/results.html">live benchmark dashboard</a>.</sub>
 
 AI models turn text, photos and other data into lists of numbers (vectors), where similar things get similar numbers. Finding the vectors closest to a query in a fraction of a millisecond over millions of items, without comparing against every one, is the job of a *vector index*.
@@ -21,8 +21,8 @@ vindex is a **self-tuning** vector index. Give it vectors and sample queries, an
 - **Zero-config Day 0, adaptable online:** no sample queries yet? `idx.build(X)` skips trial builds and finishes immediately without IDs or training queries; call `idx.adapt_queries(Q)` later to detect OOD queries, add query-guided links, and calibrate recall-targeted search without rebuilding.
 - **Fast on Apple Silicon, portable on x86_64 & ARM64:** on one core of an M3 Max, 1.12× to 2.08× faster than the fastest other index tried on 9 of 13 public VIBE datasets, level on 2, slower on 2. Runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA / AVX-512 (F/BW/VNNI) kernels build on standard stable Rust (`>= 1.89`; macOS 27 requires `>= 1.93`) with no `-C target-cpu=native` lock-in.
 - **Handles hard OOD & MIPS queries:** on chatbot attention vectors (maximum inner product), Möbius build space + query-guided links + popular-node extra edges make it 1.75× to 1.95× as fast as RoarGraph (Faiss HNSW never reaches 95%). On text-to-image search it is 2.08× (LAION) and 1.38× (ImageNet) as fast as Faiss IVF-PQ, and level with Glass on Yandex (0.93×).
-- **Changes in place:** add, delete (with occlusion-aware neighbor repair), and update items without a rebuild. After adding 10%, deleting 10%, and updating 10% (with periodic query-link refresh on OOD datasets; call `refresh_query_links()` after bulk writes or set `qlinks_refresh_every=3000`), no dataset lost more than 0.90 points of recall@10 vs. a fresh build across all 13 datasets ([docs/research/REPORT.md](docs/research/REPORT.md)).
-- **Checked in the open:** scripts recompute the benchmark tables and dashboard from the raw result files, and the full 5-part history — misses included — is preserved in [docs/research/](docs/research/).
+- **Changes in place:** add, delete (with occlusion-aware neighbor repair), and update items without a rebuild. After adding 10%, deleting 10%, and updating 10% (with periodic query-link refresh on OOD datasets; call `refresh_query_links()` after bulk writes or set `qlinks_refresh_every=3000`), no dataset lost more than 0.90 points of recall@10 vs. a fresh build across all 13 datasets ([docs/research/REPORT.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/REPORT.md)).
+- **Checked in the open:** scripts recompute the benchmark tables and dashboard from the raw result files, and the full 5-part history — misses included — is preserved in [docs/research/](https://github.com/srir84/vector-index-rust/tree/main/docs/research).
 
 ## How fast is it?
 
@@ -34,7 +34,7 @@ Queries per second on one core of an Apple M3 Max at 95% mean recall@10, on 13 p
 
 The others include Google's ScaNN, Meta's Faiss (HNSW, HNSW-SQ8 and IVF-PQ), and the research indexes Glass, RoarGraph, CoreNN and LoRANN.
 
-**The catches,** in short ([docs/BENCHMARK.md](docs/BENCHMARK.md) has them all, with every number):
+**The catches,** in short ([docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md) has them all, with every number):
 - **Measured on Apple M3 Max only.** The 13-dataset numbers were measured with a profile-guided build on Apple Silicon (where Glass's ARM kernels are switched off upstream). Runtime-dispatched x86_64 AVX-512 (F/BW/VNNI) and AVX2+FMA kernels were added after that benchmark freeze; x86_64 Linux server numbers have not yet been benchmarked and added here.
 - **We set the rivals up.** Most were tuned over a small grid of settings on sample queries, widened where a pick sat at the edge. Glass and RoarGraph ran only on the datasets where they led on 100,000-item samples. Their authors may know better settings.
 - **Only one dataset was untouched until the end.** GloVe-100 was kept out until the code was frozen, and vindex came third on it. Eight others were each held back for one round, and test queries measured progress between rounds, though they never picked vindex's settings.
@@ -70,7 +70,7 @@ tools/build_py.sh                                    # prints "vindex 0.2.0 buil
 .venv/bin/python playground/play.py ui               # or the same in a browser: http://127.0.0.1:8035/
 ```
 
-![The playground page: download a dataset, build an index, search it](playground/playground.gif)
+![The playground page: download a dataset, build an index, search it](https://raw.githubusercontent.com/srir84/vector-index-rust/main/playground/playground.gif)
 
 *The playground in a browser. Waits are sped up about 7×; the page's own clock shows the real time.*
 
@@ -101,11 +101,11 @@ idx.save("my_index")
 ssd = vindex.Index.load("my_index", vectors="ssd")             # mmap full vectors from SSD (read-only)
 ```
 
-[docs/GUIDE.md](docs/GUIDE.md) covers the rest: self-tuning details, mutations, SSD mode, threads, `diagnostics()` / `audit()`, every setting, use from Rust (`cargo run --release -p vindex --example basic`), and how to check the results yourself.
+[docs/GUIDE.md](https://github.com/srir84/vector-index-rust/blob/main/docs/GUIDE.md) covers the rest: self-tuning details, mutations, SSD mode, threads, `diagnostics()` / `audit()`, every setting, use from Rust (`cargo run --release -p vindex --example basic`), and how to check the results yourself.
 
 ## How it works, in plain words
 
-![vindex build and search pipeline](diagrams/ARCHITECTURE-d1-5b705811.png)
+![vindex build and search pipeline](https://raw.githubusercontent.com/srir84/vector-index-rust/main/diagrams/ARCHITECTURE-d1-5b705811.png)
 
 - **A map of neighbours:** each item links to a few similar items (a Vamana graph, as in DiskANN). A search walks the links toward the query.
 - **Small copies first:** the walk compares scalar-quantized codes (8 or 4 bits per coordinate) using SIMD kernels, then re-checks the best few with full `float32` vectors.
@@ -113,19 +113,19 @@ ssd = vindex.Index.load("my_index", vectors="ssd")             # mmap full vecto
 - **Shortcuts for unusual queries:** when queries look unlike the items (text searching photos, or chatbot attention heads), it links items that sample queries found together, as RoarGraph does.
 - **It tunes itself:** when built with sample queries (`tune="auto"`, the default), it benchmarks candidate degree and slack on a sample and then 8-bit vs 4-bit codes, rerank depth, and popular links on the full index — or skips trials automatically on Day 0 when no sample queries are passed.
 
-**What moved the needle most** (measured ablations at full size, 95% recall@10, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds)):
+**What moved the needle most** (measured ablations at full size, 95% recall@10, [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md#what-each-piece-adds)):
 - **Quantized 4/8-bit walk vs. float32:** 2.6× faster on GooAQ, 2.3× on LAION (`0.38×` and `0.44×` without codes)
 - **OOD question links:** **33×** faster on Llama attention vectors (`0.03×` without them)
 - **Popular-node extra links:** 2.4× faster on Llama (`0.42×` without them)
 - **Learned per-query stopping table:** 1.28× faster on GloVe (`0.78×` with a fixed list size)
 
-None of these parts is new on its own. The work is in combining them cleanly, unbiased online auditing, and portable SIMD execution. [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) names the published work each part builds on, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds) measures what each adds, and [docs/DESIGN.md](docs/DESIGN.md) goes deeper.
+None of these parts is new on its own. The work is in combining them cleanly, unbiased online auditing, and portable SIMD execution. [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md) names the published work each part builds on, [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md#what-each-piece-adds) measures what each adds, and [docs/DESIGN.md](https://github.com/srir84/vector-index-rust/blob/main/docs/DESIGN.md) goes deeper.
 
 **Start reading the Rust core at:**
-- [`crates/vindex/src/codes.rs`](crates/vindex/src/codes.rs) — 8-bit and 4-bit quantized vector packing with runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA / AVX-512 (F/BW/VNNI) scoring
-- [`crates/vindex/src/effort.rs`](crates/vindex/src/effort.rs) — learned per-query early-stopping table for recall-targeted search
-- [`crates/vindex/src/qlinks.rs`](crates/vindex/src/qlinks.rs) — automatic OOD detection and query-guided edges (text → image, attention heads)
-- [`crates/vindex/src/search.rs`](crates/vindex/src/search.rs) — Vamana graph walk and 4-wide pipelined candidate scoring (`score.rs`)
+- [`crates/vindex/src/codes.rs`](https://github.com/srir84/vector-index-rust/blob/main/crates/vindex/src/codes.rs) — 8-bit and 4-bit quantized vector packing with runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA / AVX-512 (F/BW/VNNI) scoring
+- [`crates/vindex/src/effort.rs`](https://github.com/srir84/vector-index-rust/blob/main/crates/vindex/src/effort.rs) — learned per-query early-stopping table for recall-targeted search
+- [`crates/vindex/src/qlinks.rs`](https://github.com/srir84/vector-index-rust/blob/main/crates/vindex/src/qlinks.rs) — automatic OOD detection and query-guided edges (text → image, attention heads)
+- [`crates/vindex/src/search.rs`](https://github.com/srir84/vector-index-rust/blob/main/crates/vindex/src/search.rs) — Vamana graph walk and 4-wide pipelined candidate scoring (`score.rs`)
 
 ### Repository layout
 ```text
@@ -155,13 +155,14 @@ validate/ tools/    reproducible validation checks & report/chart generators
 ## Where to go next
 | If you want | Read |
 |---|---|
-| to install and use it (Python & Rust) | [docs/GUIDE.md](docs/GUIDE.md), [playground/README.md](playground/README.md) |
-| codebase orientation & data layout | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| how it works in standard ANN terms | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md), [docs/DESIGN.md](docs/DESIGN.md) |
-| every benchmark number and caveat | [docs/BENCHMARK.md](docs/BENCHMARK.md), and [the results page](https://srir84.github.io/vector-index-rust/page/results.html) |
-| the 5-part research archive & write-up | [docs/research/README.md](docs/research/README.md), [docs/research/WRITE-UP.md](docs/research/WRITE-UP.md), [docs/research/REPORT.md](docs/research/REPORT.md) |
-| a semantic search demo (1.45M GooAQ answers) | [demo/README.md](demo/README.md) |
+| to install and use it (Python & Rust) | [docs/GUIDE.md](https://github.com/srir84/vector-index-rust/blob/main/docs/GUIDE.md), [playground/README.md](https://github.com/srir84/vector-index-rust/blob/main/playground/README.md) |
+| codebase orientation & data layout | [ARCHITECTURE.md](https://github.com/srir84/vector-index-rust/blob/main/ARCHITECTURE.md) |
+| how it works in standard ANN terms | [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md), [docs/DESIGN.md](https://github.com/srir84/vector-index-rust/blob/main/docs/DESIGN.md) |
+| every benchmark number and caveat | [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md), and [the results page](https://srir84.github.io/vector-index-rust/page/results.html) |
+| release notes & version history | [CHANGELOG.md](https://github.com/srir84/vector-index-rust/blob/main/CHANGELOG.md) |
+| the 5-part research archive & write-up | [docs/research/README.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/README.md), [docs/research/WRITE-UP.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/WRITE-UP.md), [docs/research/REPORT.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/REPORT.md) |
+| a semantic search demo (1.45M GooAQ answers) | [demo/README.md](https://github.com/srir84/vector-index-rust/blob/main/demo/README.md) |
 | the rivals' scripts and raw results | [vector-index-experiments](https://github.com/srir84/vector-index-experiments) |
 
 ## License
-MIT ([LICENSE](LICENSE)). The datasets have their own licences: see each source.
+MIT ([LICENSE](https://github.com/srir84/vector-index-rust/blob/main/LICENSE)). The datasets have their own licences: see each source.
