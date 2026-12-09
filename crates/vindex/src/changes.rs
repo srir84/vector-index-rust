@@ -61,15 +61,18 @@ pub fn delete_repair(
                 if lw.len() >= g.slots {
                     break;
                 }
-                checks += lw.len() as u64;
-                let keep = lw.iter().all(|&y| {
-                    let dyx = sp.dist(y, x);
-                    if sp.metric == Metric::Ip {
-                        if dx < 0.0 { dyx > alpha * dx } else { dyx >= dx }
-                    } else {
-                        alpha * dyx > dx
+                let mut keep = true;
+                for &y in &lw {
+                    if !g.is_alive(y as usize) {
+                        continue;
                     }
-                });
+                    checks += 1;
+                    let dyx = sp.dist(y, x);
+                    if crate::prune::occludes(sp.metric, alpha, dx, dyx) {
+                        keep = false;
+                        break;
+                    }
+                }
                 if keep {
                     lw.push(x);
                 }
@@ -198,6 +201,10 @@ impl Index {
     fn note_change(&mut self) {
         self.generation += 1;
         self.changes += 1;
+        #[cfg(feature = "research")]
+        {
+            self.buckets = None;
+        }
         let every = self.s.qlinks_refresh_every;
         if every > 0 && self.changes.is_multiple_of(every) && self.train_q.is_some() {
             let c = self.question_links_round();
@@ -241,10 +248,13 @@ impl Index {
         Ok(u)
     }
 
-    /// Add an item. Its id must be new and not `u64::MAX`.
+    /// Add an item. Its id must be new and within `0..=i64::MAX`.
     pub fn add(&mut self, id: u64, x: &[f32]) -> Result<()> {
-        if id == NO_ID {
-            return Err(Error("id u64::MAX is reserved".into()));
+        if id == NO_ID || id > i64::MAX as u64 {
+            return Err(Error("id must be in 0..=i64::MAX".into()));
+        }
+        if self.n_used >= (1usize << 31) - 1 && self.free.is_empty() && self.pending_free.is_empty() {
+            return Err(Error("index has reached maximum slot capacity (2^31 - 1)".into()));
         }
         let v = self.prepared_row(x)?;
         if self.slot_of.contains_key(&id) {

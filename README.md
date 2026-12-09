@@ -12,19 +12,19 @@
 
 AI models turn text, photos and other data into lists of numbers (vectors), where similar things get similar numbers. Finding the vectors closest to a query in a fraction of a millisecond over millions of items, without comparing against every one, is the job of a *vector index*.
 
-vindex is a **self-tuning** vector index. Give it vectors and sample queries, and it picks its own graph degree, pruning slack, 8-bit vs 4-bit code width, rerank depth, and per-query search effort to hit the accuracy target you ask for (for example `target=0.95`, which found 93.6% to 96.2% recall@10 in tests). Don't have queries yet on Day 0? `idx.build(X)` builds immediately with zero training queries, and `idx.adapt_queries(Q)` adapts the index online once real queries arrive.
+vindex is a **self-tuning** vector index. Give it vectors and sample queries, and it picks its own graph degree, pruning slack, 8-bit vs 4-bit code width, rerank depth, and per-query search effort to hit the accuracy target you ask for (at fixed `target=0.95`, the 13 archived VIBE runs measured 94.27% to 96.80% mean recall@10). Don't have queries yet on Day 0? `idx.build(X)` builds immediately with zero training queries, and `idx.adapt_queries(Q)` adapts the index online once real queries arrive.
 
 ## Why it's interesting
-- **Self-tuning out of the box:** pass sample queries (`train_queries=Q`) and `vindex` benchmarks candidate degree, slack, SQ8/SQ4 codes, rerank depth, and popular-node links automatically (`tune="auto"` is the default whenever training queries are provided), learns per-query search effort so you ask for `target=0.95` instead of guessing `ef`, and spot-checks its own recall while in use (`idx.audit()`).
+- **Self-tuning out of the box:** pass sample queries (`train_queries=Q`) and `vindex` benchmarks candidate degree/slack on a sample and 8-bit vs 4-bit codes, rerank depth, and popular-node links on the full index (`tune="auto"` is the default whenever training queries are provided), learns per-query search effort so you ask for `target=0.95` instead of guessing `ef`, and spot-checks its own recall while in use (`idx.audit()`).
 - **Zero-config Day 0, adaptable online:** no sample queries yet? `idx.build(X)` skips trial builds and finishes immediately without IDs or training queries; call `idx.adapt_queries(Q)` later to detect OOD queries, add query-guided links, and calibrate recall-targeted search without rebuilding.
-- **Fast on Apple Silicon, portable on x86_64 & ARM64:** on one core of an M3 Max, 1.12× to 2.08× faster than the fastest other index tried on 9 of 13 public VIBE datasets, level on 2, slower on 2. Runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA kernels build on standard stable Rust (`>= 1.88`) with no `-C target-cpu=native` lock-in.
+- **Fast on Apple Silicon, portable on x86_64 & ARM64:** on one core of an M3 Max, 1.12× to 2.08× faster than the fastest other index tried on 9 of 13 public VIBE datasets, level on 2, slower on 2. Runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA kernels build on standard stable Rust (`>= 1.88`; macOS 27 requires `>= 1.93`) with no `-C target-cpu=native` lock-in.
 - **Handles hard OOD & MIPS queries:** on chatbot attention vectors (maximum inner product), Möbius build space + query-guided links + popular-node extra edges make it 1.75× to 1.95× as fast as RoarGraph (Faiss HNSW never reaches 95%). On text-to-image search it is 2.08× (LAION) and 1.38× (ImageNet) as fast as Faiss IVF-PQ, and level with Glass on Yandex (0.93×).
-- **Changes in place:** add, delete (with occlusion-aware neighbor repair), and update items without a rebuild. After adding 10%, deleting 10%, and updating 10%, recall stayed within 1 point of a fresh build on all 13 datasets ([docs/research/REPORT.md](docs/research/REPORT.md)).
+- **Changes in place:** add, delete (with occlusion-aware neighbor repair), and update items without a rebuild. After adding 10%, deleting 10%, and updating 10% (with periodic query-link refresh on OOD datasets; call `refresh_query_links()` after bulk writes or set `qlinks_refresh_every=3000`), no dataset lost more than 0.90 points of recall@10 vs. a fresh build across all 13 datasets ([docs/research/REPORT.md](docs/research/REPORT.md)).
 - **Checked in the open:** scripts recompute the benchmark tables and dashboard from the raw result files, and the full 5-part history — misses included — is preserved in [docs/research/](docs/research/).
 
 ## How fast is it?
 
-Queries per second on one core of an Apple M3 Max, finding 95% of each question's true 10 closest items (recall@10), on 13 public datasets of 187,843 to 1.45 million items:
+Queries per second on one core of an Apple M3 Max at 95% mean recall@10, on 13 public datasets of 187,843 to 1.45 million items:
 - **Faster on 9:** 1.12× to 2.08× the fastest other index tried.
 - **Level on 2** (within 10%): GIST1M and Yandex.
 - **Slower on 2:** the two GloVe word datasets, where ScaNN is 1.36× and 1.37× as fast.
@@ -46,7 +46,7 @@ cd vector-index-rust
 cargo test --release -p vindex
 ```
 
-**Build the Python package and run the interactive playground** (macOS or Linux; requires stable [rustup](https://rustup.rs) `>= 1.88` and [uv](https://docs.astral.sh/uv/)):
+**Build the Python package and run the interactive playground** (macOS or Linux; requires stable [rustup](https://rustup.rs) `>= 1.88`, or `>= 1.93` on macOS 27, and [uv](https://docs.astral.sh/uv/)):
 
 ```sh
 uv venv --python 3.13 .venv
@@ -97,7 +97,7 @@ ssd = vindex.Index.load("my_index", vectors="ssd")             # mmap full vecto
 - **Small copies first:** the walk compares scalar-quantized codes (8 or 4 bits per coordinate) using SIMD kernels, then re-checks the best few with full `float32` vectors.
 - **Effort per query:** easy queries stop early and hard ones search longer, using a table learned from sample queries.
 - **Shortcuts for unusual queries:** when queries look unlike the items (text searching photos, or chatbot attention heads), it links items that sample queries found together, as RoarGraph does.
-- **It tunes itself:** when built with sample queries (`tune="auto"`, the default), it benchmarks candidate degree, slack, code width, rerank depth, and popular links on a sample and keeps the fastest — or skips trials automatically on Day 0 when no sample queries are passed.
+- **It tunes itself:** when built with sample queries (`tune="auto"`, the default), it benchmarks candidate degree and slack on a sample and then 8-bit vs 4-bit codes, rerank depth, and popular links on the full index — or skips trials automatically on Day 0 when no sample queries are passed.
 
 **What moved the needle most** (measured ablations at full size, 95% recall@10, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds)):
 - **Quantized 4/8-bit walk vs. float32:** 2.6× faster on GooAQ, 2.3× on LAION (`0.38×` and `0.44×` without codes)
@@ -135,7 +135,7 @@ validate/ tools/    reproducible validation checks & report/chart generators
 - **Filtered / metadata search:** no predicate filtering (`WHERE year = 2024`), hybrid BM25, or distributed sharding.
 - **Unverified x86_64 server benchmark parity:** runtime-dispatched AVX2+FMA kernels are implemented and CI-tested on Linux x86_64, but the 13-dataset rival comparison table was measured on an Apple M3 Max only.
 - **Ultra-fast self-tuned builds:** Day-0 `idx.build(X)` without training queries skips trial builds and is fast, and `tune="off"` skips trials even with training queries; full self-tuning (`tune="auto"` with `train_queries`) takes 1.4× to 24× as long as the fastest rival (454× on GIST1M vs LoRANN's 2s build).
-- **Read-write SSD indexes:** `Index.load(path, vectors="ssd")` mmaps `numbers.f32` to cut RAM (at 2–23× lower QPS), but refuses `add`/`delete`/`update` — load with `vectors="ram"` for mutations.
+- **Tight memory & read-only SSD mode:** in RAM mode, `vindex` uses 0.92× to 2.13× the memory per item of the fastest rival; `Index.load(path, vectors="ssd")` mmaps `numbers.f32` from SSD to cut RAM (at 2–23× lower QPS), but refuses `add`/`delete`/`update` — load with `vectors="ram"` for mutations.
 - **Scale beyond ~1.5M vectors or GPU acceleration:** tested up to 1.45M items on CPU only.
 
 ## Where to go next

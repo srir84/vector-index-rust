@@ -45,13 +45,24 @@ def main() -> None:
     idx.adapt_queries(rng.standard_normal((200, 64), dtype=np.float32))
     ids_t, _, _ = idx.search(q, k=10, target=0.95)
     assert ids_t.shape == (50, 10)
+    xn = x / np.linalg.norm(x, axis=1, keepdims=True)
+    qn = q / np.linalg.norm(q, axis=1, keepdims=True)
+    truth_cos = np.argpartition(-(qn @ xn.T), 10, axis=1)[:, :10]
+    recall_t = float(
+        np.mean([len(set(ids_t[i].tolist()) & set(truth_cos[i].tolist())) / 10.0 for i in range(50)])
+    )
+    assert recall_t >= 0.90, f"adapted target=0.95 recall@10 too low: {recall_t:.3f}"
     assert isinstance(idx.diagnostics(), list)
+
+    # Fortran-contiguous input must give identical results to C-contiguous input
+    ids_f, _, _ = idx.search(np.asfortranarray(q[:10]), k=10, target=0.95)
+    assert np.array_equal(ids_f, ids_t[:10]), "Fortran-order query batch diverged from C-order!"
 
     with tempfile.TemporaryDirectory() as d:
         idx.save(d)
         loaded = vindex.Index.load(d, vectors="ssd")
-        ids_s, _, _ = loaded.search(q[:5], k=10, list_size=80)
-        assert ids_s.shape == (5, 10)
+        ids_s, _, _ = loaded.search(q[:5], k=10, target=0.95)
+        assert np.array_equal(ids_s, ids_t[:5]), "SSD reload results diverged from RAM index!"
 
     print(f"verified abi3 wheel vindex {vindex.__version__} on Python {sys.version_info.major}.{sys.version_info.minor}")
 

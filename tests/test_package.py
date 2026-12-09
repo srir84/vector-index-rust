@@ -171,6 +171,27 @@ def test_day_zero_quickstart_1d_search_and_adapt_queries(data, tmp_path):
     empty = vindex.Index(16, "cos")
     assert empty.stats()["items"] == 0
 
+    # Fortran-contiguous and unaligned NumPy arrays must produce exact C-order results
+    x_small = np.array([[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]], dtype=np.float32)
+    idx_f = vindex.Index(2, "l2", r=4, l_build=8, learned_effort=False)
+    idx_f.build(np.asfortranarray(x_small))
+    ids_f, dists_f, _ = idx_f.search(np.asfortranarray(x_small), k=1, list_size=10)
+    assert ids_f.ravel().tolist() == [0, 1, 2], f"Fortran build/search corrupted data: {ids_f}"
+    assert np.allclose(dists_f.ravel(), [0.0, 0.0, 0.0])
+
+    # Unaligned float32 buffer view must be safely materialized without UB or corruption
+    raw = bytearray(1 + x_small.nbytes)
+    raw[1:] = x_small.tobytes()
+    unaligned = np.frombuffer(raw, dtype=np.float32, offset=1).reshape(3, 2)
+    ids_u, dists_u, _ = idx_f.search(unaligned, k=1, list_size=10)
+    assert ids_u.ravel().tolist() == [0, 1, 2]
+    assert np.allclose(dists_u.ravel(), [0.0, 0.0, 0.0])
+
+    # Positional build(x, ids, train_queries, threads, order) and learn_effort(train_questions=...) compatibility
+    idx_compat = vindex.Index(D, "cos", r=8, l_build=24, effort_questions=60)
+    idx_compat.build(x[:100], np.arange(100, dtype=np.int64), train[:60], 2, np.arange(100, dtype=np.int64))
+    idx_compat.learn_effort(train_questions=train[:60])
+
     # Research/debug helpers are excluded from default public builds
     assert not hasattr(vindex, "debug_distances")
     assert not hasattr(idx, "build_buckets")

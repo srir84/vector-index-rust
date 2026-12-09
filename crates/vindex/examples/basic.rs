@@ -39,7 +39,11 @@ fn main() -> Result<(), vindex::Error> {
     idx.delete(0)?;
     idx.update(1, &random_rows(1, dim, 5))?;
 
-    let dir = std::env::temp_dir().join("vindex-basic-example");
+    let dir = std::env::temp_dir().join(format!(
+        "vindex-basic-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos())
+    ));
     idx.save(&dir)?;
     let on_ssd = Index::load(&dir, Numbers::Ssd)?; // full vectors stay on SSD: search only
     let again = on_ssd.search(&queries, 10, Effort::Target(0.95))?;

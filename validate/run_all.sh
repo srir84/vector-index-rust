@@ -9,8 +9,13 @@
 set -u
 cd "${0:A:h}/.."
 if (( $# )); then steps=("$@"); else steps=({1..12} 14 15 16 17 18 19 20 21 23 24 25 26); fi
-cargo test -p vindex --release 2>&1 | grep -E "^test result|FAILED|panicked"
+rc=0
+cargo test -p vindex --release --all-features 2>&1 | tee /tmp/vindex_validate_cargo.log | grep -E "^test result|FAILED|panicked"
+if (( pipestatus[1] != 0 )); then rc=1; fi
 for s in $steps; do
-  .venv/bin/python -I validate/step$s.py > validate/results/step$s.log 2>&1
+  if ! .venv/bin/python -I validate/step$s.py > validate/results/step$s.log 2>&1; then
+    rc=1
+  fi
   print -r -- "$(grep -E "^step$s:" validate/results/step$s.log || print "step$s: did not finish (see validate/results/step$s.log)")"
 done
+exit $rc

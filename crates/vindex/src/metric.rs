@@ -35,7 +35,14 @@ impl Metric {
     pub fn distance_n<const N: usize>(self, q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
         match self {
             Metric::Cos => dot_n(q, xs).map(|s| 1.0 - s),
-            Metric::Ip => dot_n(q, xs).map(|s| -s),
+            Metric::Ip => {
+                let mut out = dot_n(q, xs);
+                for r in 0..N {
+                    let s = if out[r].is_finite() { out[r] } else { dot_f64(q, xs[r]) };
+                    out[r] = -s;
+                }
+                out
+            }
             Metric::L2 => l2sq_n(q, xs),
         }
     }
@@ -45,10 +52,19 @@ impl Metric {
     pub fn distance(self, q: &[f32], x: &[f32]) -> f32 {
         match self {
             Metric::Cos => 1.0 - dot(q, x),
-            Metric::Ip => -dot(q, x),
+            Metric::Ip => {
+                let s = dot(q, x);
+                -(if s.is_finite() { s } else { dot_f64(q, x) })
+            }
             Metric::L2 => l2sq(q, x),
         }
     }
+}
+
+/// Overflow-safe f64 fallback used only when `f32` dot product overflows to non-finite on finite inputs.
+#[cold]
+fn dot_f64(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum::<f64>() as f32
 }
 
 /// Lanes per accumulator block: 16 running sums = four 4-lane vector registers on Apple chips.

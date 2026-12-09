@@ -76,15 +76,16 @@ def show_list():
         notes = " ".join(t for t, on in (("in-report", d["in_report"]), ("unlike", d["unlike"])) if on)
         items = f"{d['items']:,}" if d["items"] else "?"
         print(f"{d['name']:36} {d['kind']:40} {items:>11} {d['dims'] or '?':>5} {d['gb']:6.2f}  {notes:17} {done}")
-    print("\nin-report: one of the 13 datasets in REPORT.md.  unlike: questions look unlike the items (e.g. text searching photos).")
+    print("\nin-report: one of the 13 datasets in docs/research/REPORT.md.  unlike: questions look unlike the items (e.g. text searching photos).")
 
 
 def show_build(b):
     m = b["memory"]
     print(f"\nbuilt {b['items']:,} items of {b['dims']} numbers ({b['metric']}) in {b['build_seconds']:,.0f} s on {b['threads']}")
     print(f"  sample questions: {b['sample_questions']};  test questions: {b['test_questions']}")
-    print(f"  memory: {m['total_bytes'] / 1e6:,.0f} MB ({m['total_bytes'] / b['items']:.0f} bytes per item); "
-          f"full numbers {m['full_numbers_on_ssd_bytes'] / 1e6:,.0f} MB can stay on SSD")
+    full_vec_bytes = m["full_numbers_on_ssd_bytes"] or (b["items"] * b["dims"] * 4)
+    print(f"  memory: {m['total_bytes'] / 1e6:,.0f} MB in RAM ({m['total_bytes'] / b['items']:.0f} bytes per item); "
+          f"full vectors {full_vec_bytes / 1e6:,.0f} MB can stay on SSD with vectors=\"ssd\"")
     if b.get("chosen"):
         c = b["chosen"]
         print(f"  settings picked: {c['chosen_r']} links per item, slack {c['chosen_alpha']:.1f}, "

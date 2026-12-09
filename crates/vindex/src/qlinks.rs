@@ -16,6 +16,9 @@ pub const SAMPLE: usize = 256;
 /// Returns (ratio, the items' median, checks made).
 pub fn questions_unlike_items(store: &Store, alive: &[u32], train_q: &[f32], dim: usize, seed: u64) -> (f32, f32, u64) {
     let nq = train_q.len() / dim;
+    if alive.len() < 2 || nq == 0 {
+        return (1.0, 0.0, 0);
+    }
     let mut rng = Rng::new(seed);
     let qs = rng.sample(nq, SAMPLE.min(nq));
     let its = rng.sample(alive.len(), SAMPLE.min(alive.len()));
@@ -32,6 +35,9 @@ pub fn questions_unlike_items(store: &Store, alive: &[u32], train_q: &[f32], dim
 /// The second half of the test alone: the median angle distance from a sampled item to its nearest other item,
 /// for indexes built without the test (the usage stats compare questions with it). Returns (median, checks made).
 pub fn items_gap(store: &Store, alive: &[u32], seed: u64) -> (f32, u64) {
+    if alive.len() < 2 {
+        return (0.0, 0);
+    }
     let its = Rng::new(seed).sample(alive.len(), SAMPLE.min(alive.len()));
     let inv_norm = inv_norms(store, alive);
     let mut di: Vec<f32> =
@@ -39,31 +45,43 @@ pub fn items_gap(store: &Store, alive: &[u32], seed: u64) -> (f32, u64) {
     (median(&mut di), (its.len() * alive.len()) as u64)
 }
 
-fn inv_norms(store: &Store, alive: &[u32]) -> Vec<f32> {
+fn inv_norms(store: &Store, alive: &[u32]) -> Vec<f64> {
     alive
         .par_iter()
         .map(|&u| {
             let r = store.row(u as usize);
-            let n = dot(r, r).sqrt();
-            if n > 0.0 { 1.0 / n } else { 0.0 }
+            let n = r.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            if n > 0.0 && n.is_finite() { 1.0 / n } else { 0.0 }
         })
         .collect()
 }
 
 /// Angle distance to the nearest item: 1 - the largest cosine over the items (skipping position `skip`).
-fn nearest_angle(store: &Store, alive: &[u32], inv_norm: &[f32], v: &[f32], skip: Option<usize>) -> f32 {
-    let vn = dot(v, v).sqrt().max(1e-30);
-    let mut best = f32::NEG_INFINITY;
+/// Uses `f64` norm and dot scaling so large-magnitude (`1e22`) vectors never overflow to `inf`.
+fn nearest_angle(store: &Store, alive: &[u32], inv_norm: &[f64], v: &[f32], skip: Option<usize>) -> f32 {
+    let vn = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    if !(vn > 0.0 && vn.is_finite()) {
+        return 1.0;
+    }
+    let inv_v = 1.0 / vn;
+    let mut best = f64::NEG_INFINITY;
     for (i, &u) in alive.iter().enumerate() {
         if Some(i) == skip {
             continue;
         }
-        let c = dot(v, store.row(u as usize)) * inv_norm[i] / vn;
+        let row = store.row(u as usize);
+        let d = dot(v, row);
+        let d64 = if d.is_finite() {
+            d as f64
+        } else {
+            v.iter().zip(row).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>()
+        };
+        let c = d64 * inv_norm[i] * inv_v;
         if c > best {
             best = c;
         }
     }
-    1.0 - best
+    if best.is_finite() { (1.0 - best) as f32 } else { 1.0 }
 }
 
 /// numpy's median: the middle value, or the mean of the two middle values.

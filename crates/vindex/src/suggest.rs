@@ -37,8 +37,8 @@ fn note(what: String, why: String) -> Suggestion {
 }
 
 impl Index {
-    /// Fast, O(1) health diagnostics (tombstone bloat, live OOD shift without query links, below-target recall).
-    /// Safe to call in production; never builds trial indexes.
+    /// Lightweight health diagnostics (tombstone bloat, live OOD shift without query links, below-target recall).
+    /// Reads only cached/in-memory telemetry (never scans full vectors or builds trial indexes).
     pub fn diagnostics(&self) -> Vec<Suggestion> {
         let mut out = Vec::new();
         let (used, alive) = (self.n_used, self.slot_of.len());
@@ -55,8 +55,8 @@ impl Index {
             ));
         }
 
-        // real questions unlike the items while question links are off
-        let use_report = self.usage_report();
+        // real questions unlike the items while question links are off (uses cached baseline only; never scans)
+        let use_report = self.usage().report(self.cached_item_gap());
         if let Some(u) = use_report.unlike_items {
             if !links_on && self.s.question_links != Switch::Off && u > self.s.ood_ratio as f64 {
                 out.push(note(
@@ -69,18 +69,18 @@ impl Index {
             }
         }
 
-        // accuracy below a target before learning again can start
+        // accuracy below a target (emits alert when below target before auto-relearn can run, or when auto-relearn is off)
         let spot = self.spot_report();
-        let checked = self.checked_questions();
+        let checked_len = self.monitor().spot.window.len();
         for e in &spot.estimates {
-            let t = e.label.strip_prefix("target ").and_then(|t| t.parse::<f64>().ok());
+            let t = crate::audit::parse_target_label(&e.label);
             if let (Some(t), Some(m)) = (t, e.margin) {
-                if t - e.accuracy > m && checked.len() < RELEARN_MIN {
+                if t - e.accuracy > m && (checked_len < RELEARN_MIN || self.s.relearn_every == 0) {
                     out.push(note(
                         format!("Accuracy is below its {:.0}% target.", 100.0 * t),
-                        format!("Spot checks found {:.1}% ± {:.1}%; relearning needs at least \
-                                 {RELEARN_MIN} checked queries ({} so far).",
-                                100.0 * e.accuracy, 100.0 * m, checked.len()),
+                        format!("Spot checks found {:.1}% ± {:.1}% ({} checked queries so far; \
+                                 relearning requires at least {RELEARN_MIN}).",
+                                100.0 * e.accuracy, 100.0 * m, checked_len),
                     ));
                 }
             }

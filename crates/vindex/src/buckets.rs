@@ -468,7 +468,8 @@ pub fn scan_block(codes: &[u8], lut: &[u8], n_sub: usize, out: &mut [u16; BLOCK]
     // SAFETY: `codes` and `lut` hold n_sub * 16 bytes each (checked below), and `out` holds 32 sums.
     unsafe {
         use std::arch::aarch64::*;
-        assert!(codes.len() >= n_sub * 16 && lut.len() >= n_sub * 16);
+        let need = n_sub.checked_mul(16).expect("n_sub * 16 overflows");
+        assert!(codes.len() >= need && lut.len() >= need);
         let mask = vdupq_n_u8(0x0f);
         let (mut a0, mut a1, mut a2, mut a3) = (vdupq_n_u16(0), vdupq_n_u16(0), vdupq_n_u16(0), vdupq_n_u16(0));
         for m in 0..n_sub {

@@ -200,7 +200,7 @@ impl<'a> Ctx<'a> {
             question_links: idx.train_q.is_some(),
             searches_per_s: plan.map(|p| 1.0 / time_plan(idx, self.timing_q, &p)),
             checks: plan.map(|p| p.checks),
-            bytes_per_item: idx.memory().total as f64 / idx.n_used.max(1) as f64,
+            bytes_per_item: bytes_per_item(&idx.s, idx.dim),
             seconds: t0.elapsed().as_secs_f64(),
         });
         let i = self.trials.len() - 1;
@@ -330,7 +330,7 @@ impl<'a> Ctx<'a> {
         }
         let timed: Vec<usize> = round.iter().copied().filter(|i| self.kept.iter().any(|k| k.0 == *i)).collect();
         self.time_together(&timed);
-        let pick = self.plainest(&round).or(first);
+        let pick = self.plainest(&round).or_else(|| first.filter(|&i| self.trials[i].searches_per_s.is_some()));
         self.kept.retain(|k| Some(k.0) == start || Some(k.0) == pick);
         pick
     }

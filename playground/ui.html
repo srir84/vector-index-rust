@@ -222,11 +222,11 @@ function showBuild(b) {
     ["questions unlike items", s.ood_ratio == null ? "not measured" : `ratio ${s.ood_ratio.toFixed(2)} → question links ${s.question_links ? "on" : "off"}`],
     ["links per item", `${(+s.mean_links).toFixed(1)} on average`],
     ["unreachable items", fmt(s.unreachable)],
-    ["memory", `${mb(m.total_bytes)} (${Math.round(m.total_bytes / b.items)} bytes per item), plus ${mb(m.full_numbers_on_ssd_bytes)} of full numbers that can stay on SSD`],
+    ["memory", `${mb(m.total_bytes)} in RAM (${Math.round(m.total_bytes / b.items)} bytes per item); ${mb(m.full_numbers_on_ssd_bytes || b.items * b.dims * 4)} of full vectors can stay on SSD`],
     ["built at", b.built_at],
   ];
   $("build-facts").replaceChildren(...facts.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]));
-  const parts = [["links", m.links_bytes, "--part1"], ["small copies", m.numbers_bytes, "--part2"], ["other", m.other_bytes, "--part3"]];
+  const parts = [["links", m.links_bytes, "--part1"], ["vectors + codes", m.numbers_bytes, "--part2"], ["other", m.other_bytes, "--part3"]];
   $("mem").replaceChildren(...parts.map(([, v, c]) => el("div", { style: `width:${(100 * v) / m.total_bytes}%;background:var(${c})` })));
   $("mem-legend").replaceChildren(...parts.map(([k, v, c]) => el("span", {}, el("i", { style: `background:var(${c})` }), `${k} ${mb(v)}`)));
 }

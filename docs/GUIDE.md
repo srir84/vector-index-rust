@@ -5,7 +5,7 @@ Install, try, use from Python or Rust, the settings, and how to check the result
 ## Get started
 
 ### 1. Install
-Works on macOS (Apple Silicon) and Linux (`x86_64` and `aarch64`), with Python 3.10 or newer. Release tags attach prebuilt portable `cp310-abi3` wheels on GitHub Releases, or you can build from source with stable [rustup](https://rustup.rs) (`>= 1.88`) and [uv](https://docs.astral.sh/uv/) (or plain `pip`):
+Works on macOS (Apple Silicon) and Linux (`x86_64` and `aarch64`), with Python 3.10 or newer. Release tags attach prebuilt portable `cp310-abi3` wheels on GitHub Releases, or you can build from source with stable [rustup](https://rustup.rs) (`>= 1.88`; macOS 27 requires `>= 1.93` for Mach-O `LINKEDIT` alignment) and [uv](https://docs.astral.sh/uv/) (or plain `pip`):
 
 ```sh
 git clone https://github.com/srir84/vector-index-rust.git
@@ -59,7 +59,7 @@ idx.save("my_index")                                           # a folder
 ssd = vindex.Index.load("my_index", vectors="ssd")             # mmap full vectors from SSD (read-only)
 print(idx.memory())                                            # resident bytes in RAM, by part
 print(idx.stats())
-print(idx.diagnostics())                                       # instant O(1) health hints (no trials)
+print(idx.diagnostics())                                       # lightweight health hints (cached telemetry only)
 ```
 
 - **Build:** uses all cores (`threads=N` to limit). `ids` is optional (defaults to `0..len(X)-1`) and `train_queries` (alias: `train_questions`) is optional. While it runs, `idx.build_progress()` from another thread gives the phase, step, done and total.
@@ -72,7 +72,7 @@ print(idx.diagnostics())                                       # instant O(1) he
 
 ## It tunes itself to your data
 - **At build (`tune="auto"`, the default):** when `train_queries` is provided (with at least 10,000 items and 800 sample queries), `vindex` benchmarks candidate graph degree (`r`), slack (`alpha`), 8-bit vs 4-bit codes, `rerank`, and popular-node extra links on a sample (a fifth of the data, 20,000–100,000 items) and keeps the fastest at 95% recall@10. `idx.tuning()` shows what it tried. Builds take 2.6–7× longer when trial tuning runs; on Day 0 without `train_queries` (`idx.build(X)`) it skips trials automatically, or pass `tune="off"` to skip trials even with `train_queries`.
-- **In use:** `vindex` tracks usage stats (including `bin_drift` across query difficulty bins) and runs unbiased lagged-rate Bernoulli spot checks (up to `audit_budget`, default 2% of search work). `idx.audit()` checks those against exact ground truth, reporting mean recall, `p10` tail recall, and confidence margins; when a target is missed it automatically relearns the effort table. `idx.diagnostics()` returns instant O(1) hints without running rebuild trials; `idx.suggest()` additionally runs a trial rebuild when enough spot-checked queries accumulate.
+- **In use:** `vindex` tracks usage stats (including `bin_drift` across query difficulty bins) and runs lagged-rate Bernoulli spot checks (up to `audit_budget`, default 2% of search work). `idx.audit()` checks those against exact ground truth, reporting mean recall, `p10` tail recall, and confidence margins; when a target is missed it automatically relearns the effort table. `idx.diagnostics()` returns lightweight hints from cached telemetry (never scans full vectors or builds trial indexes); `idx.suggest()` additionally runs a trial rebuild when enough spot-checked queries accumulate.
 - **A target is aimed at, not promised:** in the playground, Yahoo's target 0.95 found 93.6% of the true top 10. For the benchmark, the index picked each dataset's target on tuning queries, and the test queries then found 94.68% to 96.24%.
 
 ```python
@@ -100,7 +100,7 @@ Pass them as keywords, e.g. `vindex.Index(64, "cos", r=48, rerank=100)`. The mai
 | `seed` | 7 | build order random seed |
 | `tune` | auto | self-tune graph degree, slack, code width, rerank, and popular links at build when `train_queries` is given (`auto` or `off`; skipped automatically when `train_queries=None`) |
 | `max_bytes_per_item` | 0 | skip tuning choices exceeding this RAM budget per item (`0`: no limit) |
-| `question_bits` | 16 | query quantization against codes: `16` (i16), `32` (f32), or `8` (i8; ignored for 4-bit codes which always use 16) |
+| `question_bits` | 16 | query quantization against codes: `16` (i16), `32` (f32), or `8` (i8; `code_bits=4` requires `question_bits=16` and rejects other values with `ValueError`) |
 | `code_bits` | 8 | `8` (SQ8), `4` (SQ4, 2 values/byte), or `0` (exact `float32` walk) |
 | `audit_budget` | 0.02 | target fraction of search work spent on unbiased online spot checks (`0`: off) |
 | `relearn_every` | 500 | relearn effort table after this many new spot checks if a target is missed (`0`: never) |

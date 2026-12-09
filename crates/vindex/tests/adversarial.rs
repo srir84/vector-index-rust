@@ -346,4 +346,145 @@ fn duplicate_and_reserved_ids_fail_fast() {
     let mut ok = Index::new(d, Metric::Cos, s).unwrap();
     ok.build_auto_ids(&x, None).unwrap();
     assert!(ok.add(u64::MAX, &x[..d]).is_err());
+    assert!(ok.add((i64::MAX as u64) + 1, &x[..d]).is_err(), "ids above i64::MAX must be rejected");
+}
+
+#[test]
+fn shifted_integer_ip_audit_does_not_inflate_recall_via_loose_tie_epsilon() {
+    // Regression for Codex P0-4: vectors sharing first coord 1024 with distinct small integer tails.
+    let (n, d) = (400, 8);
+    let mut seed = 42u64;
+    let mut next_int = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 58) as i32 - 32) as f32
+    };
+    let mut x = vec![0f32; n * d];
+    for i in 0..n {
+        x[i * d] = 1024.0;
+        for j in 1..d {
+            x[i * d + j] = next_int();
+        }
+    }
+    let mut q = vec![0f32; 40 * d];
+    for i in 0..40 {
+        q[i * d] = 1024.0;
+        for j in 1..d {
+            q[i * d + j] = next_int();
+        }
+    }
+    let s = Settings {
+        r: 4,
+        l_build: 8,
+        code_bits: 0,
+        learned_effort: false,
+        audit_budget: 1e12,
+        relearn_every: 0,
+        ..Settings::default()
+    };
+    let mut idx = Index::new(d, Metric::Ip, s).unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+    let out = idx.search(&q, 10, Effort::List(10)).unwrap();
+    let rep = idx.audit();
+    let audited = rep.estimates[0].accuracy;
+
+    // Independent exact tie-aware recall@10 oracle
+    let mut exact_sum = 0.0;
+    for i in 0..40 {
+        let qi = &q[i * d..(i + 1) * d];
+        let mut ds: Vec<f32> = (0..n).map(|u| Metric::Ip.distance(qi, &x[u * d..(u + 1) * d])).collect();
+        ds.sort_by(|a, b| a.total_cmp(b));
+        let kth = ds[9];
+        let hits = out.ids[i * 10..(i + 1) * 10]
+            .iter()
+            .filter(|&&id| id >= 0 && Metric::Ip.distance(qi, &x[id as usize * d..(id as usize + 1) * d]) <= kth)
+            .count();
+        exact_sum += hits as f64 / 10.0;
+    }
+    let exact = exact_sum / 40.0;
+    assert!(
+        (audited - exact).abs() < 0.02,
+        "audited recall ({audited:.3}) diverged from exact tie-aware recall ({exact:.3})"
+    );
+}
+
+#[test]
+fn l2_centered_f64_precision_and_tiny_ip_query_scaling_preserve_exact_winner() {
+    // Regression for Codex P0-5 & P1-1:
+    // (1) Shifted L2 [10000, 3] vs [10000, 0] with rerank=1 must return exact nearest neighbor.
+    let x_l2 = [10000.0f32, 0.0, 10000.0, 1.0, 10000.0, 2.0, 10000.0, 3.0, 10000.0, 4.0, 10000.0, 255.0];
+    let s_l2 = Settings { r: 6, l_build: 16, code_bits: 8, question_bits: 32, rerank: 1, learned_effort: false, ..Settings::default() };
+    let mut idx = Index::new(2, Metric::L2, s_l2).unwrap();
+    idx.build_auto_ids(&x_l2, None).unwrap();
+    let out = idx.search(&[10000.0f32, 3.0], 1, Effort::List(100)).unwrap();
+    assert_eq!(out.ids[0], 3, "centered f64 L2 code scoring must return exact self-match");
+
+    // (2) 1D IP with tiny query 1e-41 must still rank max row (id 15) first under SQ8 + i16 queries.
+    let x_ip: Vec<f32> = (0..16).map(|i| (i * 16) as f32).collect();
+    let s_ip = Settings { r: 8, l_build: 16, code_bits: 8, question_bits: 16, rerank: 1, learned_effort: false, ..Settings::default() };
+    let mut idx_ip = Index::new(1, Metric::Ip, s_ip).unwrap();
+    idx_ip.build_auto_ids(&x_ip, None).unwrap();
+    let out_ip = idx_ip.search(&[1e-41f32], 1, Effort::List(100)).unwrap();
+    assert_eq!(out_ip.ids[0], 15, "f64 query scale must preserve 1e-41 IP winner");
+}
+
+#[test]
+fn audit_survives_streaming_writes_and_detects_non_k10_target_misses() {
+    let (n, d) = (600, 16);
+    let x = random_data(n, d, 711);
+    let tq = random_data(200, d, 712);
+    let q = random_data(60, d, 713);
+    let s = Settings {
+        r: 6,
+        l_build: 16,
+        effort_questions: 200,
+        audit_budget: 1e12,
+        relearn_every: 0,
+        ..Settings::default()
+    };
+    let mut idx = Index::new(d, Metric::Cos, s).unwrap();
+    idx.build_auto_ids(&x, Some(&tq)).unwrap();
+
+    // Search with k=5 and then do 1 add before calling audit(): pending samples must still be graded!
+    let _ = idx.search(&q, 5, Effort::Target(0.995)).unwrap();
+    idx.add(n as u64, &random_data(1, d, 714)).unwrap();
+    let rep = idx.audit();
+    assert_eq!(rep.estimates.len(), 1);
+    assert_eq!(rep.estimates[0].questions, 60, "streaming single add must not discard all pending samples");
+
+    // Verify parse_target_label handles non-k=10 target labels cleanly.
+    assert_eq!(vindex::audit::parse_target_label("target 0.995 (k=5)"), Some(0.995));
+    assert_eq!(vindex::audit::parse_target_label("target 0.95"), Some(0.95));
+
+    // Verify single-live-item item_gap does not poison OnceLock with infinity, and list_size=usize::MAX does not overflow.
+    let mut tiny = Index::new(d, Metric::Cos, Settings { r: 4, l_build: 8, ..Settings::default() }).unwrap();
+    tiny.build_auto_ids(&x[..2 * d], None).unwrap();
+    tiny.delete(1).unwrap();
+    assert!(tiny.item_gap().is_none(), "single live item must not produce infinite item_gap");
+    let huge_l = tiny.search(&q[..d], 1, Effort::List(usize::MAX)).unwrap();
+    assert_eq!(huge_l.ids[0], 0);
+}
+
+#[test]
+fn second_adapt_queries_clears_stale_ood_train_queries() {
+    let (n, d) = (400, 16);
+    // Put items tightly clustered near dim 1 (small item-to-item angle gap), and OOD queries orthogonal along dim 0.
+    let mut x = random_data(n, d, 811);
+    for i in 0..n {
+        x[i * d] = 0.0;
+        x[i * d + 1] += 5.0;
+    }
+    let mut ood_q = vec![0.0f32; 80 * d];
+    for i in 0..80 {
+        ood_q[i * d] = 1.0;
+    }
+    let s = Settings { r: 8, l_build: 20, effort_questions: 40, ..Settings::default() };
+    let mut idx = Index::new(d, Metric::Cos, s).unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+
+    let r1 = idx.adapt_queries(&ood_q).unwrap();
+    assert!(r1.question_links, "OOD queries should enable question links (ratio={:?})", r1.ood_ratio);
+    // Re-adapt with exact copies of indexed items -> ratio ~ 0 -> must clear stale OOD train_q
+    let r2 = idx.adapt_queries(&x[..80 * d]).unwrap();
+    assert!(!r2.question_links, "in-distribution re-adaptation must clear stale OOD query links");
+    assert_eq!(idx.refresh_query_links().unwrap(), 0);
 }

@@ -32,6 +32,22 @@ pub struct PruneScratch {
     kept: Vec<u32>,
 }
 
+/// Signed Vamana occlusion predicate shared by `prune` and delete neighbor repair.
+/// Returns true if an already-kept neighbor `y` at distance `dyx` to candidate `x` (which is at distance `dx`
+/// from the anchor) occludes `x` at slack `alpha`.
+#[inline]
+pub(crate) fn occludes(metric: Metric, alpha: f32, dx: f32, dyx: f32) -> bool {
+    if metric == Metric::Ip {
+        if dx < 0.0 {
+            dyx < alpha * dx
+        } else {
+            dyx < dx
+        }
+    } else {
+        alpha * dyx < dx
+    }
+}
+
 /// Pick at most `r` links for an item from `pool` (distances `pool_d` from it, in build space).
 ///
 /// `forced` go in first (they do not occlude others). Then candidates are taken closest first, in rounds

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
+requires = ["maturin>=1.14,<2"]
 build-backend = "maturin"
 
 [project]
@@ -34,3 +34,5 @@ Issues = "https://github.com/srir84/vector-index-rust/issues"
 features = ["pyo3/extension-module", "pyo3/abi3-py310"]
 python-source = "python"
 module-name = "vindex._vindex"
+include = [{ path = "../../LICENSE", format = ["sdist", "wheel"] }]
+exclude = ["**/__pycache__/**", "**/*.pyc"]

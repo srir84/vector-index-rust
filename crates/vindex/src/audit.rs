@@ -107,6 +107,11 @@ pub fn label(e: Effort, k: usize) -> String {
     if k == 10 { base } else { format!("{base} (k={k})") }
 }
 
+/// Parse the target recall from an estimate label (`"target 0.95"` or `"target 0.95 (k=20)"`).
+pub fn parse_target_label(label: &str) -> Option<f64> {
+    label.strip_prefix("target ")?.split_whitespace().next()?.parse::<f64>().ok()
+}
+
 impl SpotChecks {
     /// Sample queries from a search call at a rate targeting `budget` of search checks, strictly independent of
     /// each individual query's own check count (using lagged `avg_checks` from prior calls) so hard queries are
@@ -118,7 +123,8 @@ impl SpotChecks {
             return;
         }
         let cost = items.max(1) as f64;
-        let cap = (PENDING_BYTES / (dim * 4)).max(1);
+        let sample_bytes = dim.saturating_mul(4).saturating_add(k.saturating_mul(8)).max(1);
+        let cap = (PENDING_BYTES / sample_bytes).max(1);
         // Use lagged average checks from prior calls so inclusion probability is independent of this query's checks.
         // For an initial multi-query batch, the batch average is uniform across all queries in the batch.
         let rate_checks = if self.seen_queries > 0 {
@@ -144,7 +150,7 @@ impl SpotChecks {
                 }
                 if self.pending.len() >= cap {
                     self.dropped += 1;
-                    break;
+                    continue;
                 }
                 self.pending.push(Sample {
                     q: question(j),
@@ -199,7 +205,7 @@ impl SpotChecks {
     /// the table's floor (every group already at the smallest list), which learning again cannot lower.
     pub fn target_missed(&self) -> bool {
         self.estimates().iter().any(|e| {
-            let target = e.label.strip_prefix("target ").and_then(|t| t.parse::<f64>().ok());
+            let target = parse_target_label(&e.label);
             matches!((target, e.margin), (Some(t), Some(m)) if t - e.accuracy > m)
         })
     }
@@ -233,7 +239,13 @@ pub fn estimate(label: &str, s: &Sums, seen: &[f64]) -> Estimate {
         };
         let p = (s.correct as f64 + 1.0) / (s.answers as f64 + 2.0);
         let per_answer = p * (1.0 - p) / (s.answers as f64 / m);
-        let t = 1.96 + 2.5 / (m - 1.0); // Student's t at 97.5%, closely enough for m >= 2
+        let t = match s.questions {
+            2 => 12.706,
+            3 => 4.303,
+            4 => 3.182,
+            5 => 2.776,
+            _ => 1.96 + 2.5 / (m - 1.0),
+        };
         t * (spread.max(per_answer) / m).sqrt()
     });
     let p10 = (seen.len() >= 10).then(|| {

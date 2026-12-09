@@ -4,7 +4,7 @@
 //! reuse them (values outside the range are clipped). A search walks on these copies and
 //! re-checks its best candidates with the full numbers.
 
-use crate::metric::{dot, Metric};
+use crate::metric::Metric;
 
 /// Per-position scale of the copies, plus the copies themselves (one row of `dim` bytes per slot).
 #[derive(Clone, Debug)]
@@ -15,8 +15,8 @@ pub struct Codes {
     pub step: Vec<f32>,
     /// `dim` bytes per slot, slot-major.
     pub data: Vec<u8>,
-    /// Straight-line formula only: squared length of each decoded copy.
-    pub norm2: Vec<f32>,
+    /// L2 only: centered squared length `||code * step||^2` of each decoded copy, kept in f64 to avoid cancellation.
+    pub norm2: Vec<f64>,
     /// Query quantization width when scoring against codes: 32 (f32), 16 (i16), or 8 (i8).
     pub qbits: u8,
     /// Bits per number: 8 (one byte each), or 4 (two per byte: in each block of 32 numbers, byte j holds number j
@@ -24,17 +24,19 @@ pub struct Codes {
     pub bits: u8,
 }
 
-/// A question prepared for distances to copies: `a = q * step`, `c = sum(q * low)`, `qn2 = |q|^2`. With whole-number
-/// questions, `a` is held as `a16` or `a8` with `a ~ scale * a16`; `a8_sum` is the sum of `a8`.
+/// A query prepared for distances to copies: `a = q * step`, `c = sum(q * low)`, `qn2 = |q|^2`. With whole-number
+/// queries, `a` is held as `a16` or `a8` with `a ~ scale * a16`; `a8_sum` is the sum of `a8`.
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
     pub a: Vec<f32>,
-    pub c: f32,
-    pub qn2: f32,
+    pub c: f64,
+    pub qn2: f64,
     pub a16: Vec<i16>,
     pub a8: Vec<i8>,
-    pub scale: f32,
-    pub a8_sum: i32,
+    pub scale: f64,
+    pub a8_sum: i64,
+    /// Set when integer query quantization would underflow/overflow `lim < 1`, falling back to `a` (f32).
+    pub fallback_f32: bool,
 }
 
 const LEVELS: f32 = 255.0;
@@ -61,7 +63,14 @@ impl Codes {
         let step = lo
             .iter()
             .zip(&hi)
-            .map(|(l, h)| if h > l { (h - l) / levels } else { 1.0 })
+            .map(|(&l, &h)| {
+                if h > l {
+                    let s = ((h as f64 - l as f64) / levels as f64) as f32;
+                    if s > 0.0 && s.is_finite() { s } else { 1.0 }
+                } else {
+                    1.0
+                }
+            })
             .collect();
         let low = lo.iter().map(|l| if l.is_finite() { *l } else { 0.0 }).collect();
         Codes {
@@ -120,7 +129,9 @@ impl Codes {
         let row = &mut self.data[slot * rb..(slot + 1) * rb];
         row.fill(0);
         for j in 0..d {
-            let v = ((x[j] - self.low[j]) / self.step[j]).round_ties_even().clamp(0.0, levels) as u8;
+            let v = (((x[j] as f64 - self.low[j] as f64) / self.step[j] as f64)
+                .round_ties_even()
+                .clamp(0.0, levels as f64)) as u8;
             if bits == 8 {
                 row[j] = v;
             } else {
@@ -134,7 +145,7 @@ impl Codes {
     }
 
     /// Recompute the centered squared norm `||code * step||^2` of `slot` for L2 distance.
-    /// Centering at `low` avoids catastrophic f32 cancellation on shifted coordinates.
+    /// Centering at `low` and storing in `f64` avoids catastrophic cancellation on shifted coordinates.
     pub fn recompute_norm2(&mut self, slot: usize) {
         if self.metric != Metric::L2 {
             return;
@@ -144,13 +155,13 @@ impl Codes {
             let y = self.value(slot, j) as f64 * self.step[j] as f64;
             s += y * y;
         }
-        self.norm2[slot] = s as f32;
+        self.norm2[slot] = s;
     }
 
     /// The numbers a copy stands for.
     pub fn decode(&self, slot: usize) -> Vec<f32> {
         let d = self.dim;
-        (0..d).map(|j| self.low[j] + self.value(slot, j) as f32 * self.step[j]).collect()
+        (0..d).map(|j| (self.low[j] as f64 + self.value(slot, j) as f64 * self.step[j] as f64) as f32).collect()
     }
 
     #[inline]
@@ -159,71 +170,89 @@ impl Codes {
         &self.data[slot * rb..(slot + 1) * rb]
     }
 
-    /// Prepare a question once; then `distance` is one pass over the copy's bytes.
-    /// For L2, both `q` and decoded copies are centered at `low` so coordinate origin shifts
-    /// cannot cause catastrophic f32 cancellation in `||q||^2 + ||y||^2 - 2 q.y`.
+    /// Prepare a query once; then `distance` is one pass over the copy's bytes.
+    /// For L2, both `q` and decoded copies are centered at `low` and norms/offsets are kept in `f64`
+    /// so origin shifts and tiny/large scales cannot suffer f32 cancellation or scale underflow.
     pub fn prepare(&self, q: &[f32], out: &mut Prepared) {
         out.a.clear();
+        out.fallback_f32 = false;
+        let mut a64 = Vec::with_capacity(self.dim);
         if self.metric == Metric::L2 {
             let mut qn2 = 0f64;
             for j in 0..self.dim {
                 let dq = q[j] as f64 - self.low[j] as f64;
                 qn2 += dq * dq;
-                out.a.push((dq * self.step[j] as f64) as f32);
+                let w = dq * self.step[j] as f64;
+                a64.push(w);
+                out.a.push(w as f32);
             }
             out.c = 0.0;
-            out.qn2 = qn2 as f32;
+            out.qn2 = qn2;
         } else {
-            out.a.extend(q.iter().zip(&self.step).map(|(x, s)| x * s));
-            out.c = dot(q, &self.low);
+            let mut c = 0f64;
+            for j in 0..self.dim {
+                let qj = q[j] as f64;
+                c += qj * self.low[j] as f64;
+                let w = qj * self.step[j] as f64;
+                a64.push(w);
+                out.a.push(w as f32);
+            }
+            out.c = c;
             out.qn2 = 0.0;
         }
         if self.qbits == 32 {
             return;
         }
-        // whole numbers: the largest |a| maps to the largest allowed value; 16-bit sums of up to dim products of
-        // 255 must stay inside a 32-bit sum. Scaling in f64 prevents overflow on tiny nonzero queries.
+        // Integer query quantization: keep worst-case `dim`-element dot sum strictly inside `i32`.
         let lim = if self.qbits == 16 {
-            (i32::MAX as f64 / (self.levels() as f64 * self.dim as f64)).floor().min(32767.0)
+            (i32::MAX as f64 / (self.levels() as f64 * self.dim.max(1) as f64)).floor().min(32767.0)
         } else {
-            127.0
+            (i32::MAX as f64 / (128.0 * self.dim.max(1) as f64)).floor().min(127.0)
         };
-        let top = out.a.iter().fold(0f64, |m, &v| m.max((v as f64).abs()));
-        out.scale = if top > 0.0 && top.is_finite() { (top / lim) as f32 } else { 1.0 };
+        if lim < 1.0 {
+            out.fallback_f32 = true;
+            return;
+        }
+        let top = a64.iter().fold(0f64, |m, &v| m.max(v.abs()));
+        out.scale = if top > 0.0 && top.is_finite() { top / lim } else { 1.0 };
         let inv = if top > 0.0 && top.is_finite() { lim / top } else { 0.0 };
         if self.qbits == 16 {
             out.a16.clear();
-            out.a16.extend(out.a.iter().map(|&v| (v as f64 * inv).round().clamp(-lim, lim) as i16));
+            out.a16.extend(a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i16));
             if self.bits == 4 {
-                out.a16.resize(self.row_bytes() * 2, 0); // the padded numbers of the last block count nothing
+                out.a16.resize(self.row_bytes() * 2, 0); // padded tail of the last 32-element block
             }
         } else {
             out.a8.clear();
-            out.a8.extend(out.a.iter().map(|&v| (v as f64 * inv).round().clamp(-lim, lim) as i8));
-            out.a8_sum = out.a8.iter().map(|&v| v as i32).sum();
+            out.a8.extend(a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i8));
+            out.a8_sum = out.a8.iter().map(|&v| v as i64).sum();
         }
     }
 
-    /// The question's sum against the copy's bytes, `sum(a * byte)`, in the question's own number type.
+    /// The query's sum against the copy's bytes, `sum(a * byte)`, in `f64` to avoid scale underflow or cancellation.
     #[inline]
-    fn sums<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f32; N] {
+    fn sums<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f64; N] {
+        if p.fallback_f32 {
+            return dot_u8_n(&p.a, rows).map(|v| v as f64);
+        }
         match self.qbits {
-            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale * v as f32),
-            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale * v as f32),
-            8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale * (v + 128 * p.a8_sum) as f32),
-            _ => dot_u8_n(&p.a, rows),
+            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale * v as f64),
+            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale * v as f64),
+            8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale * (v as i64 + 128i64 * p.a8_sum) as f64),
+            _ => dot_u8_n(&p.a, rows).map(|v| v as f64),
         }
     }
 
-    /// Distance from a prepared question to the copy in `slot`.
+    /// Distance from a prepared query to the copy in `slot`.
     #[inline]
     pub fn distance(&self, p: &Prepared, slot: usize) -> f32 {
         let s = p.c + self.sums(p, [self.row(slot)])[0];
-        match self.metric {
+        let d = match self.metric {
             Metric::Cos => 1.0 - s,
             Metric::Ip => -s,
-            Metric::L2 => p.qn2 + self.norm2[slot] - 2.0 * s,
-        }
+            Metric::L2 => (p.qn2 + self.norm2[slot] - 2.0 * s).max(0.0),
+        };
+        d as f32
     }
 
     /// `distance(p, slot)` for several copies at once, each to the last bit as `distance` gives it.
@@ -233,11 +262,12 @@ impl Codes {
         let mut out = [0f32; N];
         for r in 0..N {
             let s = p.c + dots[r];
-            out[r] = match self.metric {
+            let d = match self.metric {
                 Metric::Cos => 1.0 - s,
                 Metric::Ip => -s,
-                Metric::L2 => p.qn2 + self.norm2[slots[r]] - 2.0 * s,
+                Metric::L2 => (p.qn2 + self.norm2[slots[r]] - 2.0 * s).max(0.0),
             };
+            out[r] = d as f32;
         }
         out
     }
@@ -434,6 +464,9 @@ unsafe fn avx2_dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N], blocks: u
 /// padded to whole blocks of 32), for several copies side by side. Exact whole numbers.
 #[inline]
 pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
+    if N == 0 {
+        return [0i32; N];
+    }
     let nb = cs[0].len();
     assert!(nb.is_multiple_of(16) && a.len() == nb * 2 && cs.iter().all(|c| c.len() == nb), "4-bit rows come in blocks of 16 bytes");
     #[cfg(target_arch = "x86_64")]
@@ -627,6 +660,7 @@ pub(crate) fn portable_u8_blocks(a: &[f32], c: &[u8], blocks: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metric::dot;
 
     #[test]
     fn four_bit_copies_pack_unpack_and_sum_exactly() {
@@ -654,7 +688,7 @@ mod tests {
                         Metric::Ip => -dot(&q, &back),
                         Metric::L2 => crate::metric::l2sq(&q, &back),
                     };
-                    let bound = d as f32 * 0.5 * p.scale * 15.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-4;
+                    let bound = d as f32 * 0.5 * (p.scale as f32) * 15.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-4;
                     assert!((c.distance(&p, i) - exact).abs() <= bound, "d {d} {metric:?}");
                 }
                 let four = c.distance_n(&p, [0, 2, 4, 8]);
@@ -690,7 +724,7 @@ mod tests {
                         let got = if qbits == 16 { dot_u8_i16_n(&p.a16, [row])[0] } else { dot_u8_i8_n(&p.a8, [row])[0] };
                         assert_eq!(got as i64, plain, "d {d} qbits {qbits}");
                         // close to the float distance: each of the d terms is off by at most half a step of 255
-                        let bound = d as f32 * 0.5 * p.scale * 255.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-5;
+                        let bound = d as f32 * 0.5 * (p.scale as f32) * 255.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-5;
                         let (di, df) = (c.distance(&p, i), exact.distance(&pf, i));
                         assert!((di - df).abs() <= bound, "d {d} qbits {qbits} {metric:?}: {di} vs {df}");
                     }

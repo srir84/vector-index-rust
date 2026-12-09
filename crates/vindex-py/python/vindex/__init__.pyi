@@ -1,16 +1,16 @@
 from os import PathLike
-from typing import Any, Literal, overload
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 __version__: str
 
-Metric = Literal["cos", "cosine", "angular", "ip", "dot", "inner_product", "l2", "euclidean"]
-StorageMode = Literal["ram", "ssd"]
+_Metric = Literal["cos", "cosine", "angular", "ip", "dot", "inner_product", "l2", "euclidean"]
+_StorageMode = Literal["ram", "ssd"]
 
 class Index:
-    """Embedded vector search index safe to share across Python threads.
+    """Self-tuning embedded vector search index safe to share across Python threads.
 
     Searches execute concurrently under a shared read lock; mutations (`build`, `add`,
     `delete`, `update`, `adapt_queries`, `save`) acquire an exclusive write lock.
@@ -19,7 +19,7 @@ class Index:
     def __init__(
         self,
         dim: int,
-        metric: Metric = "cos",
+        metric: _Metric = "cos",
         **settings: Any,
     ) -> None: ...
 
@@ -28,10 +28,10 @@ class Index:
         x: NDArray[np.float32],
         ids: NDArray[np.int64] | None = None,
         train_queries: NDArray[np.float32] | None = None,
-        *,
-        train_questions: NDArray[np.float32] | None = None,
         threads: int | None = None,
         order: NDArray[np.int64] | None = None,
+        *,
+        train_questions: NDArray[np.float32] | None = None,
     ) -> None:
         """Build the index from `(n, dim)` float32 vectors.
 
@@ -42,7 +42,6 @@ class Index:
         """
         ...
 
-    @overload
     def search(
         self,
         q: NDArray[np.float32],
@@ -80,9 +79,9 @@ class Index:
     @staticmethod
     def load(
         path: str | PathLike[str],
-        vectors: StorageMode | None = None,
+        vectors: _StorageMode | None = None,
         *,
-        numbers: StorageMode | None = None,
+        numbers: _StorageMode | None = None,
     ) -> "Index":
         """Load a saved index folder. `vectors="ram"` (default) supports search + mutation; `vectors="ssd"` maps full vectors read-only."""
         ...
@@ -90,7 +89,12 @@ class Index:
     def add(self, id: int, x: NDArray[np.float32]) -> None: ...
     def delete(self, id: int) -> None: ...
     def update(self, id: int, x: NDArray[np.float32]) -> None: ...
-    def learn_effort(self, train_queries: NDArray[np.float32]) -> None: ...
+    def learn_effort(
+        self,
+        train_queries: NDArray[np.float32] | None = None,
+        *,
+        train_questions: NDArray[np.float32] | None = None,
+    ) -> None: ...
     def effort_table(self, target: float) -> tuple[list[int], list[float]]: ...
     def build_progress(self) -> dict[str, Any]: ...
     def memory(self) -> dict[str, int]: ...

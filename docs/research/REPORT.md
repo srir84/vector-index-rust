@@ -13,7 +13,7 @@ Five parts:
 
 **In one line:** still ahead of the fastest rival on the same eleven datasets, and the change test now passes on all thirteen. GloVe is still lost to ScaNN (0.73×), and so is the new held-back GloVe-100 (0.73×). Fresh builds are steadier but not fully steady.
 
-![Our speed over the fastest rival's on each dataset, part 5 and part 4](diagrams/speed-part5.png)
+![Our speed over the fastest rival's on each dataset, part 5 and part 4](../../diagrams/speed-part5.png)
 
 ## The targets in SPEC.md, part 5
 
@@ -122,7 +122,7 @@ The picks moved on seven of the twelve datasets, but memory moved on only two, w
 
 **In one line:** with every item of all twelve datasets (187,843 to 1.45 million), at 95% of the true top 10 on one core, the index is ahead of the fastest rival on eleven. Only ScaNN on GloVe is faster, by 1.35×.
 
-![Our speed over the fastest rival's on each dataset, at full size and in the samples](diagrams/speed-part4.png)
+![Our speed over the fastest rival's on each dataset, at full size and in the samples](../../diagrams/speed-part4.png)
 
 ## The targets in SPEC.md, part 4
 
@@ -272,7 +272,7 @@ Each index was built on 90% of its items; then 10% more were added, 10% deleted 
 
 **In one line:** at 95% of the true top 10, on one core, the index is now ahead of every rival on eight of twelve datasets and level on three. Only ScaNN on GloVe is still clearly faster (1.25×).
 
-![Our speed over the fastest rival's on each of the twelve datasets](diagrams/speed-part3.png)
+![Our speed over the fastest rival's on each of the twelve datasets](../../diagrams/speed-part3.png)
 
 ## The targets in SPEC.md, part 3
 
@@ -410,7 +410,7 @@ Bytes per item:
 
 **In one line:** at 95% of the true top 10, the index is now the fastest of seven on six of nine datasets, including all four held back until the end. ScaNN (GloVe), Glass (Yandex) and RoarGraph (Llama) are still faster on one dataset each.
 
-![Speed at 95% on one core: part 2, part 1 and six rivals on nine datasets](diagrams/speed-part2.png)
+![Speed at 95% on one core: part 2, part 1 and six rivals on nine datasets](../../diagrams/speed-part2.png)
 
 ## The targets in SPEC.md, part 2
 
@@ -550,7 +550,7 @@ Bytes per item:
 
 **In one line:** the Rust index reproduces the experiments' final design exactly, and at 95% of the true top 10 it is faster than HNSW, DiskANN and CoreNN on every dataset; Glass is still about twice as fast where it reaches 95%, and ScaNN (on GloVe) and RoarGraph (on Llama) are faster on one dataset each.
 
-![Speed at 95% on one core: ours against six rivals on five datasets](diagrams/speed.png)
+![Speed at 95% on one core: ours against six rivals on five datasets](../../diagrams/speed.png)
 
 ## The targets in SPEC.md
 

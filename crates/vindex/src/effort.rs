@@ -13,14 +13,12 @@ pub const N_BINS: usize = 8;
 pub const L_GRID: [usize; 18] = [10, 15, 20, 30, 40, 50, 70, 100, 150, 200, 300, 400, 600, 800, 1000, 1500, 2000, 3000];
 /// Learning stops after the first list size where the training questions reach this accuracy.
 pub const ENOUGH: f64 = 0.995;
-/// Scale-relative tie tolerance for comparing two `f32` distances `d` and `threshold`.
-/// Prevents tiny-scale MIPS/L2 data from falsely matching unrelated items while still allowing `f32` rounding ties.
+/// ULP-based tie tolerance for comparing two `f32` distances `d` and `threshold`.
+/// Allows 4 ULPs of floating-point rounding difference while never collapsing genuinely distinct scores
+/// (such as shifted integer inner products) or tiny-scale MIPS distances.
 #[inline]
-pub fn within_tie(metric: crate::metric::Metric, d: f32, threshold: f32) -> bool {
-    let tol = match metric {
-        crate::metric::Metric::Cos => 1e-5_f32 * threshold.abs().max(0.1),
-        crate::metric::Metric::Ip | crate::metric::Metric::L2 => 1e-5_f32 * threshold.abs(),
-    };
+pub fn within_tie(_metric: crate::metric::Metric, d: f32, threshold: f32) -> bool {
+    let tol = 4.0 * f32::EPSILON * threshold.abs();
     d <= threshold + tol
 }
 
