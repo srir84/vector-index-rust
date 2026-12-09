@@ -1,6 +1,6 @@
 # How vindex works
 
-The README says it in plain words; this page uses the standard terms. `DESIGN.md` explains each part and every default in depth. Paths in this page are from the repository's top folder.
+The README says it in plain words; this page uses standard ANN terminology. [DESIGN.md](DESIGN.md) covers each part in depth. Paths in this page are from the repository's top folder.
 
 ## The parts
 - **Graph:** a Vamana graph. Each item links to at most `r` others, chosen with alpha-pruning (`alpha`, called "slack" in the docs). A search is a beam search from one start item, with a candidate list of size L.
@@ -11,20 +11,20 @@ The README says it in plain words; this page uses the standard terms. `DESIGN.md
 - **Deletes:** a deleted item's in-neighbours are repaired at once. Each takes up to 8 of the deleted item's links, keeping one only where alpha-pruning says it reaches a new direction. After 210,831 changes to Landmark, recall stayed within 0.63 points of a fresh build.
 - **Memory layout:** after the build, items are renumbered in breadth-first order from the start item, so linked items sit near each other in memory.
 
-`DESIGN.md` explains each part and every default. The ideas were first tried in Python in [vector-index-experiments](https://github.com/srir84/vector-index-experiments) (`bench/ours/`).
+[DESIGN.md](DESIGN.md) explains the algorithmic details. The ideas were first tried in Python in [vector-index-experiments](https://github.com/srir84/vector-index-experiments) (`bench/ours/`).
 
 ## How it compares to known methods
-None of these parts is new on its own. The work is in combining them, the self-tuning and checking, and a fast ARM implementation.
+None of these parts is new on its own. The work is in combining them cleanly, unbiased online recall auditing, and runtime-dispatched ARM NEON/SDOT + x86_64 AVX2+FMA kernels.
 
 | Part | Builds on | What vindex does differently |
 |---|---|---|
 | Graph build and search | Vamana / DiskANN ([Subramanya et al., NeurIPS 2019](https://proceedings.neurips.cc/paper/2019/hash/09853c7fb1d3f8ee67a61b6bf4a7f8e6-Abstract.html)) | Nothing new. |
-| Quantized search, exact re-rank | Glass (SQ8 on HNSW), Faiss scalar quantizer | 4-bit codes when the tuning finds them faster, and the query kept as 16-bit integers. |
-| Per-query budget | LAET ([Li et al., SIGMOD 2020](https://dl.acm.org/doi/10.1145/3318464.3380600)), DARTH ([2025](https://arxiv.org/abs/2505.19001)) | One cheap feature (the 10th candidate's distance) and a lookup table, no model. Any recall target at query time. |
-| Out-of-distribution links | RoarGraph ([Chen et al., VLDB 2024](https://arxiv.org/abs/2408.08933)), OOD-DiskANN ([Jaiswal et al., 2022](https://arxiv.org/abs/2211.12850)) | Switched on automatically by comparing query-to-item and item-to-item distances, and redone every 3,000 changes. |
-| Inner product on a graph | Möbius transformation ([Zhou et al., NeurIPS 2019](https://papers.nips.cc/paper/2019/hash/0fd7e4f42a8b4b4ef33394d35212b13e-Abstract.html)) | Used only to build the graph. |
-| Deletes | FreshDiskANN ([Singh et al., 2021](https://arxiv.org/abs/2105.09613)) | Repaired at once, without batch consolidation. |
-| Picking settings | Faiss's parameter autotuning | Trial builds on a sample, timed. A new choice wins only when clearly faster, so rebuilds pick the same. |
+| Quantized search, exact re-rank | Glass (SQ8 on HNSW), Faiss scalar quantizer | 4-bit codes when tuning finds them faster, 16-bit integer queries, and runtime-dispatched NEON/SDOT + AVX2+FMA kernels. |
+| Per-query budget | LAET ([Li et al., SIGMOD 2020](https://dl.acm.org/doi/10.1145/3318464.3380600)), DARTH ([2025](https://arxiv.org/abs/2505.19001)) | One cheap feature (the 10th candidate's distance at `L1 = 10`) and a lookup table, no model. Any recall target at query time, calibrated at build or online via `adapt_queries()`. |
+| Out-of-distribution links | RoarGraph ([Chen et al., VLDB 2024](https://arxiv.org/abs/2408.08933)), OOD-DiskANN ([Jaiswal et al., 2022](https://arxiv.org/abs/2211.12850)) | Switched on automatically by comparing query-to-item and item-to-item distances; attachable online via `adapt_queries()` and refreshed explicitly via `refresh_query_links()` (or periodically via `qlinks_refresh_every`). |
+| Inner product on a graph | Möbius transformation ([Zhou et al., NeurIPS 2019](https://papers.nips.cc/paper/2019/hash/0fd7e4f42a8b4b4ef33394d35212b13e-Abstract.html)) | Used to build the graph and then dropped from RAM (recomputed lazily only on mutation). |
+| Deletes | FreshDiskANN ([Singh et al., 2021](https://arxiv.org/abs/2105.09613)) | Repaired at once with occlusion-aware pruning, without batch consolidation; `update()` retires the old slot to avoid phantom inbound edges. |
+| Picking settings | Faiss's parameter autotuning | Opt-in (`tune="auto"`) trial builds on a sample, timed. A new choice wins only when clearly faster, so rebuilds pick consistently. |
 
 ## Words used in the code and docs
 The code and older docs use plain words for standard terms:

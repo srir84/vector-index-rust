@@ -1,4 +1,4 @@
-//! Picking settings at build (part 2, DESIGN.md sections 16 and 19): try a few choices of links per item, slack and
+//! Build-time auto-tuning: benchmarks candidate degree, slack, and quantization settings on a sample.
 //! copy size on a small part of the data, keep the fastest at the target accuracy, then build the whole index with it.
 //!
 //! The trial: a random fifth of the items (at least 20,000, at most 100,000), built with the build's own sample
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::effort::TIE_EPS;
+use crate::effort::within_tie;
 use crate::index::{Effort, Index, Settings, Switch, Tune};
 use crate::metric::{normalize, Metric};
 use crate::progress::Progress;
@@ -119,18 +119,14 @@ fn switch_name(s: Switch) -> &'static str {
 /// choices taking turns within each round, each keeping its fastest round, so a stall or a slow drift on a busy
 /// machine hits them all alike.
 pub(crate) const ROUNDS: usize = 5;
-/// Re-check counts tried after the build, on the real index (part 3, DESIGN.md section 20).
+/// Rerank candidate counts tried on the built index after graph construction.
 pub const RERANK_CHOICES: [usize; 3] = [15, 25, 50];
-/// Choices within this of the fastest count as tied, and the plainest of them is kept: the one in use first. Ties
-/// broken by timing noise made fresh builds pick differently, and some of those picks were 9-13% apart once
-/// built in full (part 5, step 37).
+/// Choices within this ratio of the fastest count as tied; prefer the simpler setting to avoid noise-driven flips.
 pub(crate) const TIE: f64 = 1.02;
 /// Each timed run lasts at least this long (the timing questions are repeated to fill it).
 const MIN_RUN_S: f64 = 0.2;
 const RUNS: usize = 1;
-/// A close call, a choice within this of a bar (the 2% tie or the 5% clear win), is timed `MORE_ROUNDS` rounds more
-/// before it is decided. Timed as a round times them, the same choice moved by up to 3% between fresh builds; three
-/// identical indexes timed for 12 rounds of 0.5 s came within 0.3% of each other (part 5, step 37).
+/// A close call (within this margin of the tie or win threshold) runs `MORE_ROUNDS` extra rounds to reduce variance.
 pub(crate) const CLOSE: f64 = 0.015;
 pub(crate) const MORE_ROUNDS: usize = 20;
 
@@ -447,7 +443,7 @@ pub(crate) fn plan(idx: &Index, q: &[f32], tenth: &[f32], target: f64) -> Option
             .dists
             .chunks(10)
             .zip(tenth)
-            .map(|(ds, &tt)| ds.iter().filter(|&&d| d <= tt + TIE_EPS).count().min(10))
+            .map(|(ds, &tt)| ds.iter().filter(|&&d| within_tie(idx.metric, d, tt)).count().min(10))
             .sum();
         let a = correct as f64 / (10 * nq) as f64;
         acc.push(acc.last().map_or(a, |&p| p.max(a)));
@@ -521,7 +517,7 @@ mod tests {
     fn the_build_uses_what_the_tuning_chose() {
         let d = 8;
         let (x, tq) = (data(12_000, d, 3), data(1_000, d, 4));
-        let mut a = Index::new(d, Metric::Cos, Settings { l_build: 40, effort_questions: 400, ..Settings::default() }).unwrap();
+        let mut a = Index::new(d, Metric::Cos, Settings { tune: Tune::Auto, l_build: 40, effort_questions: 400, ..Settings::default() }).unwrap();
         a.build(&x, &(0..12_000u64).collect::<Vec<_>>(), Some(&tq)).unwrap();
         let t = a.tuning.clone().unwrap();
         assert_eq!((a.s.r, a.s.alpha), (t.chosen_r, t.chosen_alpha));

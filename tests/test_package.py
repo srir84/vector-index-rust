@@ -14,7 +14,9 @@ def exact_top10(x, q, metric):
         x = x / np.linalg.norm(x, axis=1, keepdims=True)
         q = q / np.linalg.norm(q, axis=1, keepdims=True)
     if metric == "l2":
-        d = (q * q).sum(1)[:, None] - 2 * q @ x.T + (x * x).sum(1)[None, :]
+        q64, x64 = q.astype(np.float64), x.astype(np.float64)
+        diff = q64[:, None, :] - x64[None, :, :]
+        d = (diff * diff).sum(axis=2)
     else:
         d = -(q @ x.T)
     return np.argsort(d, axis=1, kind="stable")[:, :10]
@@ -92,3 +94,79 @@ def test_reports(data):
     assert set(p) == {"phase", "step", "done", "total"}
     assert idx.usage()["questions"] == 100
     assert idx.memory()["total_bytes"] > 0
+
+
+def test_adversarial_edge_cases(data, tmp_path):
+    x, train, q = data
+    # 1. SSD mode must refuse delete() cleanly without poisoning the lock
+    idx = built(x, train, metric="l2")
+    path = str(tmp_path / "ssd_idx")
+    idx.save(path)
+    ssd = vindex.Index.load(path, numbers="ssd")
+    with pytest.raises(ValueError):
+        ssd.delete(0)
+    # Lock must not be poisoned: searches still succeed
+    found, _, _ = ssd.search(q[:5], k=10, target=0.95)
+    assert found.shape == (5, 10) and (found >= 0).all()
+
+    # 2. Large k with learned effort must not truncate with -1 placeholders
+    found50, _, _ = idx.search(q[:20], k=50, target=0.90)
+    assert found50.shape == (20, 50)
+    assert (found50 >= 0).all()
+    assert all(len(set(row.tolist())) == 50 for row in found50)
+
+    # 3. Non-finite target or threads=0 must be rejected cleanly
+    with pytest.raises(ValueError):
+        idx.search(q[:5], k=10, target=float("nan"))
+    with pytest.raises(ValueError):
+        idx.search(q[:5], k=10, target=0.95, threads=0)
+
+    # 4. Shifted L2 vectors must retain high recall under 8-bit codes
+    shift = np.float32(8192.0)
+    xs, ts, qs = x[:2000] + shift, train[:600] + shift, q[:50] + shift
+    idx_s = built(xs, ts, metric="l2")
+    got, _, _ = idx_s.search(qs, k=10, target=0.95)
+    truth = exact_top10(xs, qs, "l2")
+    recall = np.mean([len(set(f) & set(t)) / 10 for f, t in zip(got, truth)])
+    assert recall >= 0.88, recall
+
+
+def test_day_zero_quickstart_1d_search_and_adapt_queries(data, tmp_path):
+    x, train, q = data
+    # Day 0: build with zero training queries and auto-generated ids
+    idx = vindex.Index(D, metric="cos")
+    idx.build(x)
+
+    # 1D single-query search returns 1D arrays and scalar int check count
+    ids1, dists1, checks1 = idx.search(q[0], k=10)
+    assert ids1.shape == (10,) and dists1.shape == (10,) and isinstance(checks1, int)
+    assert (ids1 >= 0).all()
+
+    # 2D batch search defaults to fixed list_size when uncalibrated
+    ids2, dists2, checks2 = idx.search(q[:20], k=10)
+    assert ids2.shape == (20, 10) and checks2.shape == (20,)
+    assert (ids2[0] == ids1).all()
+
+    # Explicit target=0.95 raises before calibration
+    with pytest.raises(ValueError):
+        idx.search(q[:5], k=10, target=0.95)
+
+    # adapt_queries calibrates without rebuilding the base graph
+    rep = idx.adapt_queries(train)
+    assert rep["effort_questions"] > 0
+    found, _, _ = idx.search(q, k=10, target=0.95)
+    truth = exact_top10(x, q, "cos")
+    recall = np.mean([len(set(f) & set(t)) / 10 for f, t in zip(found, truth)])
+    assert recall >= 0.90, recall
+
+    # Fast O(1) diagnostics and clean vectors="ssd" load alias
+    assert isinstance(idx.diagnostics(), list)
+    path = str(tmp_path / "day0")
+    idx.save(path)
+    loaded = vindex.Index.load(path, vectors="ssd")
+    ids_ssd, _, _ = loaded.search(q[0], k=10, target=0.95)
+    assert (ids_ssd == found[0]).all()
+
+    # Research/debug helpers are excluded from default public builds
+    assert not hasattr(vindex, "debug_distances")
+    assert not hasattr(idx, "build_buckets")

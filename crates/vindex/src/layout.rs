@@ -1,4 +1,4 @@
-//! Renumbering items so linked items sit near each other in memory (part 2, DESIGN.md section 18).
+//! Cache-friendly node reordering so graph neighbors sit close together in memory.
 //!
 //! After the build, items take the order in which a breadth-first walk of the links from the start item meets them.
 //! A search then reads copies, link lists and full numbers from fewer, closer memory pages. Answers and checks do
@@ -9,11 +9,34 @@ use std::collections::VecDeque;
 use crate::index::{Index, NO_ID};
 use crate::store::Store;
 
-/// Rows of `width` values moved to their new places: row `new` gets old row `order[new]`; rows past the order keep
-/// their place (spare slots).
+/// Rows of `width` values moved to their new places in place: row `new` gets old row `order[new]`;
+/// rows past `order.len()` keep their place (spare slots). Uses O(n) bits + O(width) scratch instead of copying `v`.
 fn permute_rows<T: Copy>(v: &mut [T], width: usize, order: &[u32]) {
-    let moved: Vec<T> = order.iter().flat_map(|&o| v[o as usize * width..(o as usize + 1) * width].iter().copied()).collect();
-    v[..moved.len()].copy_from_slice(&moved);
+    let n = order.len();
+    if n < 2 || width == 0 {
+        return;
+    }
+    let mut done = vec![false; n];
+    let mut tmp = Vec::with_capacity(width);
+    for start in 0..n {
+        if done[start] || order[start] as usize == start {
+            done[start] = true;
+            continue;
+        }
+        tmp.clear();
+        tmp.extend_from_slice(&v[start * width..(start + 1) * width]);
+        let mut cur = start;
+        loop {
+            done[cur] = true;
+            let src = order[cur] as usize;
+            if src == start {
+                v[cur * width..(cur + 1) * width].copy_from_slice(&tmp);
+                break;
+            }
+            v.copy_within(src * width..(src + 1) * width, cur * width);
+            cur = src;
+        }
+    }
 }
 
 impl Index {

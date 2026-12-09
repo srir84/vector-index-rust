@@ -1,13 +1,22 @@
 [package]
 name = "vindex"
-description = "A fast, memory-lean vector search index (link map + learned effort + question links + 1-byte copies)"
+description = "Fast embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["vector-search", "ann", "vamana", "mips", "simd"]
+categories = ["algorithms", "database-implementations", "science"]
+
+[features]
+# Exposes experimental bucket search and validation helpers used by historical benchmark scripts.
+research = []
 
 [dependencies]
 rayon = "1.12"
 memmap2 = "0.9"
-# part 2's records (usage stats) are saved as readable JSON next to the index
+# Usage records are persisted as readable JSON alongside the index.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

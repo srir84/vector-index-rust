@@ -1,15 +1,22 @@
 [package]
 name = "vindex-py"
+description = "Python bindings for the vindex embedded vector search index"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 
 [lib]
-name = "vindex"
+name = "_vindex"
 crate-type = ["cdylib"]
+
+[features]
+research = ["vindex/research"]
 
 [dependencies]
 vindex = { path = "../vindex" }
-pyo3 = { version = "0.30", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
 numpy = "0.30"
 rayon = "1.12"

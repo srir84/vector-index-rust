@@ -221,7 +221,7 @@ def build(name, report, threads=None, sample_questions=SAMPLE_QUESTIONS, metric=
     out.mkdir(parents=True)
     np.savez(out / "set_aside.npz", sample_rows=sample_rows, test_rows=test_rows)
 
-    idx = vindex.Index(dim, metric=metric)
+    idx = vindex.Index(dim, metric=metric, tune="auto")
     failed = []
 
     def run():

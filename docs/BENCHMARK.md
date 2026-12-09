@@ -1,6 +1,8 @@
 # The benchmark: vindex against other vector indexes
 
-The README has the short version. This page has every number behind it, how it was measured, and every caveat. [The results page](https://srir84.github.io/vector-index-rust/page/results.html) has a chart for each dataset, and `REPORT.md` every table from all five parts. Paths in this page are from the repository's top folder.
+The README has the short version. This page has every number behind it, how it was measured, and every caveat. [The results page](https://srir84.github.io/vector-index-rust/page/results.html) has a chart for each dataset, and [docs/research/REPORT.md](research/REPORT.md) preserves every table from all five parts. Paths in this page are from the repository's top folder.
+
+> **Benchmark provenance:** The 13-dataset numbers below were measured on an Apple M3 Max with `tune="auto"` (now opt-in; default is `tune="off"` for fast deterministic builds) and a profile-guided build at the v0.1.0 benchmark freeze. Runtime-dispatched x86_64 AVX2+FMA kernels were added afterwards; Linux x86_64 server benchmark numbers have not yet been run and added here.
 
 ## The result
 
@@ -65,7 +67,7 @@ Made by `tools/draw_report.py readme`. vindex's numbers come from `validate/resu
 - **Build time:** slower than the fastest other index on all 13 datasets: 1.4× (Yandex) to 24× (Yi) as long, and 454× on GIST1M, where LoRANN builds in 2 seconds. Trying settings is part of it: on 100,000-item samples, builds took 2.6–7× longer with it. `tune="off"` skips it, at a cost in speed.
 - **Memory:** with everything in memory, 0.92× to 2.13× the fastest other index's memory per item: less on GooAQ and arXiv, about the same as Glass on Yandex, Landmark and NYTimes, and more against RoarGraph (1.5× to 1.56×), Faiss IVF-PQ and LoRANN (1.26× to 1.32×) and ScaNN (1.66× and 2.13×). It can leave the full vectors on SSD, using 0.14× to 1.25× the fastest other index's memory, but then answers 2–23× fewer queries per second.
 - **Unreachable items:** a few items can't be found by any search: 0 to 1,209 per dataset, out of up to 1.45 million (GIST1M has the most).
-- **Scope:** one machine, tested up to 1.45 million items, no filtered search, and fast only on Apple silicon.
+- **Scope:** one machine, tested up to 1.45 million items, no filtered search, and benchmarked only on Apple Silicon so far (runtime-dispatched x86_64 AVX2+FMA kernels are implemented and CI-tested, but x86_64 server QPS numbers are not yet measured).
 
 ## What each piece adds
 Each dataset built at full size with the settings its tuned build picked, then again with one piece changed. Speed at 95% recall@10 on test queries, one core, as a share of the first row (step 46, `validate/step46_pieces.py`). "–": the piece was not in use there.

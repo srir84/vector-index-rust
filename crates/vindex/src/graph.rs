@@ -29,6 +29,7 @@ impl Graph {
     }
 
     /// Build from arrays (e.g. a map exported from the prototype). Every item is alive.
+    #[cfg(feature = "research")]
     pub fn from_parts(nbrs: Vec<u32>, deg: Vec<u32>, slots: usize) -> Self {
         let n = deg.len();
         assert_eq!(nbrs.len(), n * slots, "nbrs must be n x slots");

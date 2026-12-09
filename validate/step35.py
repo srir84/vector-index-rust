@@ -60,9 +60,9 @@ def main():
     rep = Report("step35")
     changed = frozen_changes()
     rep.check("the code is as frozen in step 28", not changed, "unchanged" if not changed else "; ".join(changed[:5]))
-    report = (ROOT / "REPORT.md").read_text()
+    report = (ROOT / "docs" / "research" / "REPORT.md").read_text()
     p4 = report[report.index("# Part 4"):report.index("# Part 3")]
-    write_up = (ROOT / "WRITE-UP.md").read_text()
+    write_up = (ROOT / "docs" / "research" / "WRITE-UP.md").read_text()
     ours = ours_full()
     s27 = {c["check"].split(" ")[0].rstrip(":"): c["data"] for c in json.loads((OUT / "step27.json").read_text())["checks"]
            if c.get("data")}

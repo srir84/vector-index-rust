@@ -1,4 +1,4 @@
-//! Changes one at a time (Fix 7; DESIGN.md section 9): add, delete with repair right away, update in place.
+//! Incremental mutations: add, delete with immediate neighbor repair, and in-place-ID updates.
 
 use crate::build::{back_links, out_links_one, LinkScratch};
 use crate::graph::Graph;
@@ -62,7 +62,15 @@ pub fn delete_repair(
                     break;
                 }
                 checks += lw.len() as u64;
-                if lw.iter().all(|&y| alpha * sp.dist(y, x) > dx) {
+                let keep = lw.iter().all(|&y| {
+                    let dyx = sp.dist(y, x);
+                    if sp.metric == Metric::Ip {
+                        if dx < 0.0 { dyx > alpha * dx } else { dyx >= dx }
+                    } else {
+                        alpha * dyx > dx
+                    }
+                });
+                if keep {
                     lw.push(x);
                 }
             }
@@ -152,20 +160,32 @@ impl Index {
 
     /// Put numbers `v` (already scaled) in slot `u` and link it in, as one new item of a build batch.
     fn insert_slot(&mut self, u: u32, v: &[f32]) {
+        self.ensure_flipped();
         let (d, ui) = (self.dim, u as usize);
         self.store.set(ui, v);
         if let Some(f) = &mut self.flipped {
             Index::flip_into(v, &mut f[ui * d..(ui + 1) * d]);
         }
-        let (r, l, alpha) = (self.s.r, self.s.l_build, self.s.alpha);
-        let sp = space_of(&self.flipped, &self.store, d, self.metric);
-        let mut ls = LinkScratch::default();
-        let mut out = Vec::with_capacity(r);
-        let checks = out_links_one(&self.graph, &sp, self.start, u, l, r, alpha, &mut ls, &mut out);
-        self.graph.set_links(ui, &out);
         if self.graph.has_extra() {
             self.graph.extra_n[ui] = 0; // a reused slot does not keep the deleted item's extra links
         }
+        // If every prior item was deleted, re-root the entry point at this newly inserted slot.
+        if !self.graph.is_alive(self.start as usize) {
+            self.start = u;
+            self.graph.set_links(ui, &[]);
+            self.graph.alive[ui] = 1;
+            if let Some(c) = &mut self.codes {
+                c.set(ui, v);
+            }
+            return;
+        }
+        let (r, l, alpha) = (self.s.r, self.s.l_build, self.s.alpha);
+        let sp = space_of(&self.flipped, &self.store, d, self.metric);
+        let mut ls = std::mem::take(&mut self.link_scratch);
+        let mut out = Vec::with_capacity(r);
+        let checks = out_links_one(&self.graph, &sp, self.start, u, l, r, alpha, &mut ls, &mut out);
+        self.link_scratch = ls;
+        self.graph.set_links(ui, &out);
         self.graph.alive[ui] = 1;
         back_links(&mut self.graph, &sp, &[u], r, alpha);
         if let Some(c) = &mut self.codes {
@@ -176,6 +196,7 @@ impl Index {
 
     /// Count one change; every `qlinks_refresh_every` changes, redo the question links (when they are on).
     fn note_change(&mut self) {
+        self.generation += 1;
         self.changes += 1;
         let every = self.s.qlinks_refresh_every;
         if every > 0 && self.changes.is_multiple_of(every) && self.train_q.is_some() {
@@ -195,28 +216,36 @@ impl Index {
         }
     }
 
-    fn delete_inner(&mut self, id: u64, reuse_slot: bool) -> Result<u32> {
+    fn delete_inner(&mut self, id: u64, count_change: bool) -> Result<u32> {
+        if matches!(self.store, Store::Mapped { .. }) {
+            return Err(Error("the full numbers are on SSD (read-only); load with numbers=\"ram\" to change items".into()));
+        }
         let Some(u) = self.slot_of.remove(&id) else {
             return Err(Error(format!("no item with id {id}")));
         };
+        self.ensure_flipped();
         if u == self.start {
             self.move_start(u);
         }
         let (r, l, alpha, nr) = (self.s.r, self.s.l_build, self.s.alpha, self.s.n_replace);
         let sp = space_of(&self.flipped, &self.store, self.dim, self.metric);
-        let mut ls = LinkScratch::default();
+        let mut ls = std::mem::take(&mut self.link_scratch);
         let checks = delete_repair(&mut self.graph, &sp, self.start, u, l, r, alpha, nr, self.s.repair, &mut ls);
+        self.link_scratch = ls;
         self.change_checks += checks;
         self.ext[u as usize] = NO_ID;
-        if reuse_slot {
-            self.pending_free.push(u);
+        self.pending_free.push(u);
+        if count_change {
             self.note_change();
         }
         Ok(u)
     }
 
-    /// Add an item. Its id must be new.
+    /// Add an item. Its id must be new and not `u64::MAX`.
     pub fn add(&mut self, id: u64, x: &[f32]) -> Result<()> {
+        if id == NO_ID {
+            return Err(Error("id u64::MAX is reserved".into()));
+        }
         let v = self.prepared_row(x)?;
         if self.slot_of.contains_key(&id) {
             return Err(Error(format!("id {id} is already in the index; use update")));
@@ -237,11 +266,12 @@ impl Index {
         self.delete_inner(id, true).map(|_| ())
     }
 
-    /// Replace an item's numbers: delete without freeing the slot, then link the new numbers into the same slot.
+    /// Replace an item's numbers: retire the old slot (hiding any unvisited inbound edges until batch cleanup)
+    /// and link the new numbers into a clean slot. Counts as one change.
     pub fn update(&mut self, id: u64, x: &[f32]) -> Result<()> {
         let v = self.prepared_row(x)?;
-        let u = self.delete_inner(id, false)?;
-        drop_dead_links(&mut self.graph, std::iter::once(u as usize));
+        let _old = self.delete_inner(id, false)?;
+        let u = self.new_slot();
         self.ext[u as usize] = id;
         self.slot_of.insert(id, u);
         self.insert_slot(u, &v);
@@ -345,5 +375,22 @@ mod tests {
             let got = found(&out.ids, 0);
             assert!(got + 60 >= fresh_found, "{repair:?}: {got} of 1000, a fresh build {fresh_found}");
         }
+    }
+
+    #[test]
+    fn update_retires_old_slot_preventing_phantom_inbound_edges() {
+        let (n, d) = (500, 12);
+        let x = data(n, d, 801);
+        let mut idx = small_index(&x, d);
+        idx.s.cleanup_batch = 1_000;
+        let old_slot = idx.slot_of[&42];
+        let far = vec![100.0f32; d];
+        idx.update(42, &far).unwrap();
+        let new_slot = idx.slot_of[&42];
+        assert_ne!(old_slot, new_slot, "update must retire old slot instead of reviving it with uncleaned inbound edges");
+        assert!(!idx.graph.is_alive(old_slot as usize), "retired slot must remain dead until batch cleanup");
+        assert!(idx.graph.is_alive(new_slot as usize));
+        let out = idx.search(&far, 1, Effort::List(40)).unwrap();
+        assert_eq!(out.ids[0], 42);
     }
 }

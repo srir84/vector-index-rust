@@ -23,7 +23,7 @@ pub const SUB_DIMS: usize = 2;
 pub const BLOCK: usize = 32;
 /// A padded place in a block.
 pub const NONE: u32 = u32::MAX;
-/// k-means rounds, and sample rows per centre (step 40: at full size the buckets need more than the samples do).
+/// k-means rounds, and sample rows per centre.
 pub const KMEANS_ROUNDS: usize = 10;
 pub const KMEANS_ROWS_PER_CENTRE: usize = 64;
 const CODE_ROUNDS: usize = 20;

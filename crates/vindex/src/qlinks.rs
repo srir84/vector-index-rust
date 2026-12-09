@@ -1,4 +1,4 @@
-//! Question links (Fix 3, automatic; Fix 8, twice) — DESIGN.md section 8.
+//! Query-guided graph edges for out-of-distribution (OOD) query workloads.
 
 use rayon::prelude::*;
 

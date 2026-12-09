@@ -1,4 +1,4 @@
-//! Usage stats (part 2, DESIGN.md section 13): what searches have done since the build, or since the last reset.
+//! Online usage telemetry: query counts, check quantiles, hit popularity, and difficulty-bin drift.
 //!
 //! Each search call adds up its own tally and merges it into the index's once, under a lock, so the cost per
 //! question is a clock read and a few additions. Times and distances go into histograms whose buckets are
@@ -136,6 +136,10 @@ impl Usage {
             learned_questions: learned,
             fixed_questions: self.fixed,
             hard_share: (learned > 0).then(|| hardness[..2].iter().sum()),
+            bin_drift: (learned > 0).then(|| {
+                let target = 1.0 / N_BINS as f64;
+                0.5 * hardness.iter().map(|&h| (h - target).abs()).sum::<f64>()
+            }),
             hardness,
             unlike_items: match (median_gap, item_gap) {
                 (Some(m), Some(g)) if g > 0.0 => Some(m / g as f64),
@@ -164,6 +168,8 @@ pub struct UsageReport {
     pub hardness: Vec<f64>,
     /// Share in the two hardest bins (the sample questions: 0.25).
     pub hard_share: Option<f64>,
+    /// Total variation distance (0..1) between live query hardness bins and uniform training quantiles.
+    pub bin_drift: Option<f64>,
     /// Median angle distance from a question to its best answer, over the items' own (the build's
     /// "questions unlike items" ratio, measured on real questions).
     pub unlike_items: Option<f64>,

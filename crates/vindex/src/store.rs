@@ -33,13 +33,6 @@ impl Store {
         Ok(Store::Mapped { dim, rows: bytes / (dim * 4), map })
     }
 
-    #[inline]
-    pub fn dim(&self) -> usize {
-        match self {
-            Store::Ram { dim, .. } | Store::Mapped { dim, .. } => *dim,
-        }
-    }
-
     pub fn rows(&self) -> usize {
         match self {
             Store::Ram { dim, data } => data.len() / dim.max(&1),
