@@ -5,7 +5,15 @@ Install, try, use from Python or Rust, the settings, and how to check the result
 ## Get started
 
 ### 1. Install
-Works on macOS (Apple Silicon) and Linux (`x86_64` and `aarch64`), with Python 3.10 or newer. Release tags attach prebuilt portable `cp310-abi3` wheels on GitHub Releases, or you can build from source with stable [rustup](https://rustup.rs) (`>= 1.88`; macOS 27 requires `>= 1.93` for Mach-O `LINKEDIT` alignment) and [uv](https://docs.astral.sh/uv/) (or plain `pip`):
+Works on macOS (Apple Silicon) and Linux (`x86_64` and `aarch64`), with Python 3.10 or newer.
+
+**From PyPI / crates.io (no compiler required for Python):**
+```sh
+pip install vindex-rs     # imports as `import vindex`
+cargo add vindex          # Rust library
+```
+
+**From source** (requires stable [rustup](https://rustup.rs) `>= 1.89`; macOS 27 requires `>= 1.93` for Mach-O `LINKEDIT` alignment, and [uv](https://docs.astral.sh/uv/) or `pip`):
 
 ```sh
 git clone https://github.com/srir84/vector-index-rust.git
@@ -14,7 +22,7 @@ uv venv --python 3.13 .venv                          # or: python3 -m venv .venv
 uv pip install --python .venv numpy maturin h5py     # or: .venv/bin/pip install numpy maturin h5py
 tools/build_py.sh                                    # builds the package into .venv and checks it loads
 ```
-The last line should print `vindex 0.1.0 built and loads`. `h5py` is only for the playground below.
+The last line should print `vindex 0.2.0 built and loads`. `h5py` is only for the playground below.
 
 For 1–7% more speed on your local CPU, `tools/build_py_pgo.sh` builds it guided by a practice run (needs `rustup component add llvm-tools-preview`).
 

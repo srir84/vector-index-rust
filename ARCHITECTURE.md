@@ -50,8 +50,8 @@ vector-index-rust/
 | Module | Responsibility |
 |---|---|
 | `index` | Public `Index`, `Settings`, `Effort`, `Tune`, `Switch`, `Repair`, `AdaptReport`, `Memory`, `Stats`, `SearchOut` |
-| `metric` | Exact `float32` `Cos`/`Ip`/`L2` distances (`dot_n`, `l2sq_n`) with ARM NEON and runtime-dispatched x86_64 AVX2+FMA kernels, bit-for-bit identical to `portable::dot`/`portable::l2sq` |
-| `codes` | SQ8 / SQ4 scalar quantization, query preparation (`i16`/`i8`/`f32`), and SIMD kernels (ARM NEON + runtime `dotprod` SDOT, x86_64 AVX2+FMA) |
+| `metric` | Exact `float32` `Cos`/`Ip`/`L2` distances (`dot_n`, `l2sq_n`) with ARM NEON and runtime-dispatched x86_64 AVX-512F + AVX2+FMA kernels, bit-for-bit identical to `portable::dot`/`portable::l2sq` |
+| `codes` | SQ8 / SQ4 scalar quantization, zero-alloc query preparation (`i16`/`i8`/`f32`), and SIMD kernels (ARM NEON + runtime `dotprod` SDOT, x86_64 AVX-512F/BW/VNNI + AVX2+FMA) |
 | `persist` | Directory save/load (`meta.bin` written last, streamed `numbers.f32`, snapshot validation, `Numbers::Ram` or `Numbers::Ssd`) |
 | `audit` | Lagged-rate Bernoulli online spot checks (`SpotChecks`), mean + `p10` tail recall and confidence margins (`Estimate`) |
 | `usage` | Query counters, check quantiles, hardness bin distribution, and `bin_drift` |
@@ -86,7 +86,7 @@ vector-index-rust/
 2. Each thread reuses a thread-local `Scratch` (`search.rs`: `Visited` generation array, `SortedList`, `Prepared` quantized query) so the inner graph walk allocates no working buffers in steady state.
 3. `codes.prepare(q, &mut s.prep)` (`codes.rs`) computes scaled query weights (`i16` by default) and `f64` offsets/norms.
 4. For `Effort::Target(t)`: stage 1 walks to `L1 = 10` (`search::walk`) to measure the 10th-candidate distance `z`, maps `z` to one of 8 difficulty bins via `effort.table_array()`, and continues the walk to `L2.max(k)`. For `Effort::List(l)`: walks directly to `l.max(k)` (clamped by graph capacity).
-5. Inside `walk`, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (NEON/SDOT or AVX2+FMA).
+5. Inside `walk`, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (ARM NEON/SDOT or x86_64 AVX-512F/BW/VNNI / AVX2+FMA).
 6. `search::finish_rerank` re-scores the top `rerank.max(k)` candidates with exact `float32` vectors (`store.row` + `metric.distance_n`) and writes the final `k` external IDs and exact distances.
 7. If `track_usage` or `audit_budget > 0` is enabled, per-batch counters and lagged-rate Bernoulli spot-check samples merge once under the `monitor` mutex.
 
