@@ -24,7 +24,7 @@ None of these parts is new on its own. The work is in combining them cleanly, un
 | Out-of-distribution links | RoarGraph ([Chen et al., VLDB 2024](https://arxiv.org/abs/2408.08933)), OOD-DiskANN ([Jaiswal et al., 2022](https://arxiv.org/abs/2211.12850)) | Switched on automatically by comparing query-to-item and item-to-item distances; attachable online via `adapt_queries()` and refreshed explicitly via `refresh_query_links()` (or periodically via `qlinks_refresh_every`). |
 | Inner product on a graph | Möbius transformation ([Zhou et al., NeurIPS 2019](https://papers.nips.cc/paper/2019/hash/0fd7e4f42a8b4b4ef33394d35212b13e-Abstract.html)) | Used to build the graph and then dropped from RAM (recomputed lazily only on mutation). |
 | Deletes | FreshDiskANN ([Singh et al., 2021](https://arxiv.org/abs/2105.09613)) | Repaired at once with occlusion-aware pruning, without batch consolidation; `update()` retires the old slot to avoid phantom inbound edges. |
-| Picking settings | Faiss's parameter autotuning | Opt-in (`tune="auto"`) trial builds on a sample, timed. A new choice wins only when clearly faster, so rebuilds pick consistently. |
+| Picking settings | Faiss's parameter autotuning | Self-tuning trial builds on a sample (`tune="auto"` default when `train_queries` is given; skipped on Day-0 `build(X)`). A new choice wins only when clearly faster, so rebuilds pick consistently. |
 
 ## Words used in the code and docs
 The code and older docs use plain words for standard terms:

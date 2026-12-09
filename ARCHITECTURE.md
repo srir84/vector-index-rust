@@ -56,7 +56,7 @@ vector-index-rust/
 | `audit` | Unbiased lagged-rate Bernoulli online spot checks (`SpotChecks`), mean + `p10` tail recall and confidence margins (`Estimate`) |
 | `usage` | Query counters, check quantiles, hit popularity, and query difficulty `bin_drift` |
 | `suggest` | O(1) `Index::diagnostics()` health hints and `Index::suggest()` trial-backed rebuild recommendations |
-| `tune` | Opt-in (`Tune::Auto`) sample trial benchmarking for degree, slack, code width, rerank, and popular links |
+| `tune` | Build-time self-tuning (`Tune::Auto` default when `train_queries` is supplied): sample trial benchmarking for degree, slack, code width, rerank, and popular links |
 | `progress` | Thread-safe build progress snapshots (`phase`, `step`, `done`, `total`) |
 
 ### Internal modules (`pub(crate)`)
@@ -114,7 +114,7 @@ A saved index is a directory (little-endian binary + JSON):
 - `numbers.f32`: full `float32` vectors streamed directly to disk in slot order (zero extra full-dataset copy).
 - `train_q.f32`: training queries (kept only when query links are enabled; stale file removed otherwise).
 - `usage.json`, `checked_q.f32`: online usage stats and spot-check queries.
-- `tuning.json`: opt-in `Tune::Auto` trial log (when tuning ran).
+- `tuning.json`: build-time self-tuning trial log (when `Tune::Auto` ran with training queries).
 
 ## Python package surface
 ```python

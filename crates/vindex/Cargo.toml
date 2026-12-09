@@ -1,6 +1,6 @@
 [package]
 name = "vindex"
-description = "Fast embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
+description = "Self-tuning embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,7 +2,7 @@
 
 The README has the short version. This page has every number behind it, how it was measured, and every caveat. [The results page](https://srir84.github.io/vector-index-rust/page/results.html) has a chart for each dataset, and [docs/research/REPORT.md](research/REPORT.md) preserves every table from all five parts. Paths in this page are from the repository's top folder.
 
-> **Benchmark provenance:** The 13-dataset numbers below were measured on an Apple M3 Max with `tune="auto"` (now opt-in; default is `tune="off"` for fast deterministic builds) and a profile-guided build at the v0.1.0 benchmark freeze. Runtime-dispatched x86_64 AVX2+FMA kernels were added afterwards; Linux x86_64 server benchmark numbers have not yet been run and added here.
+> **Benchmark provenance:** The 13-dataset numbers below were measured on an Apple M3 Max with default self-tuning (`tune="auto"`) and a profile-guided build at the v0.1.0 benchmark freeze. Runtime-dispatched x86_64 AVX2+FMA kernels were added afterwards; Linux x86_64 server benchmark numbers have not yet been run and added here.
 
 ## The result
 

@@ -35,8 +35,10 @@ class Index:
     ) -> None:
         """Build the index from `(n, dim)` float32 vectors.
 
-        `ids` defaults to `0..n`. `train_queries` is optional: when omitted, the index builds
-        immediately for fixed-`list_size` search and can be calibrated later with `adapt_queries()`.
+        `ids` defaults to `0..n`. `train_queries` is optional: when provided (with `tune="auto"`,
+        the default), the index self-tunes graph degree, slack, quantization width, rerank depth,
+        and per-query search effort automatically. When omitted, the index builds immediately for
+        Day-0 search and can be adapted later with `adapt_queries()`.
         """
         ...
 

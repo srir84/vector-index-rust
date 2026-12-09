@@ -1,6 +1,6 @@
 # Design
 
-> **Note:** This document is the deep-dive algorithmic design note written incrementally during the original 5-part build. Some current library defaults (`tune="off"`, `qlinks_refresh_every=0`, `repair="occlude"`, `n_replace=8`, Day-0 `build(X)` + `adapt_queries(Q)`, and x86_64 AVX2+FMA SIMD) evolved afterwards; see [GUIDE.md](GUIDE.md) and [ARCHITECTURE.md](../ARCHITECTURE.md) for current defaults and APIs.
+> **Note:** This document is the deep-dive algorithmic design note written incrementally during the original 5-part build. Some current library defaults (`qlinks_refresh_every=0`, `repair="occlude"`, `n_replace=8`, Day-0 `build(X)` + `adapt_queries(Q)`, and x86_64 AVX2+FMA SIMD) evolved afterwards; see [GUIDE.md](GUIDE.md) and [ARCHITECTURE.md](../ARCHITECTURE.md) for current defaults and APIs.
 
 **In one line:** the algorithmic design behind `vindex`, written so each component can be understood and checked piece by piece.
 

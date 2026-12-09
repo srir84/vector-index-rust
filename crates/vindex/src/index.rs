@@ -165,7 +165,7 @@ impl Default for Settings {
             audit_budget: 0.02,
             effort_apart: true,
             relearn_every: 500,
-            tune: Tune::Off,
+            tune: Tune::Auto,
             tune_target: 0.95,
             max_bytes_per_item: 0,
             renumber: true,

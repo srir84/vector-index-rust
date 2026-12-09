@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vindex"
 version = "0.1.0"
-description = "Fast embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
+description = "Self-tuning embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
 readme = "../../README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
