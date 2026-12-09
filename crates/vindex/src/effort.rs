@@ -1,4 +1,4 @@
-//! The learned effort (Fix 1, better version; DESIGN.md section 5).
+//! Per-query recall-targeted early stopping (learned effort tables).
 //!
 //! Every search starts with a list of 10. When those are all opened, z = minus the distance of the 10th
 //! alive item found so far tells how hard the question is; its group (one of 8, split at cut points learned
@@ -13,8 +13,14 @@ pub const N_BINS: usize = 8;
 pub const L_GRID: [usize; 18] = [10, 15, 20, 30, 40, 50, 70, 100, 150, 200, 300, 400, 600, 800, 1000, 1500, 2000, 3000];
 /// Learning stops after the first list size where the training questions reach this accuracy.
 pub const ENOUGH: f64 = 0.995;
-/// An answer counts if its distance is at most the true 10th distance plus this (the experiments' tie rule).
-pub const TIE_EPS: f32 = 1e-3;
+/// ULP-based tie tolerance for comparing two `f32` distances `d` and `threshold`.
+/// Allows 4 ULPs of floating-point rounding difference while never collapsing genuinely distinct scores
+/// (such as shifted integer inner products) or tiny-scale MIPS distances.
+#[inline]
+pub fn within_tie(_metric: crate::metric::Metric, d: f32, threshold: f32) -> bool {
+    let tol = 4.0 * f32::EPSILON * threshold.abs();
+    d <= threshold + tol
+}
 
 /// What was learned from the training questions.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,10 +75,12 @@ impl Learned {
         Learned { cuts, levels, correct: c, checks: k, questions: bins.len() }
     }
 
-    /// The cheapest list size per group so the training questions reach `target` accuracy: repeatedly give one
-    /// group a bigger size, choosing the upgrade with the most extra correct answers per extra check.
-    pub fn table(&self, target: f64) -> Vec<usize> {
+    /// Stack-allocated version of `table` (zero heap allocation on the search hot path).
+    pub fn table_array(&self, target: f64) -> [usize; N_BINS] {
         let nl = self.levels.len();
+        if nl == 0 || self.correct.len() < nl * N_BINS || self.checks.len() < nl * N_BINS {
+            return [L1; N_BINS];
+        }
         let gc = |a: usize, b: usize| self.correct[a * N_BINS + b];
         let gk = |a: usize, b: usize| self.checks[a * N_BINS + b];
         let mut lvl = [0usize; N_BINS];
@@ -97,7 +105,13 @@ impl Learned {
                 None => break,
             }
         }
-        lvl.iter().map(|&a| self.levels[a]).collect()
+        lvl.map(|a| self.levels[a])
+    }
+
+    /// The cheapest list size per group so the training questions reach `target` accuracy: repeatedly give one
+    /// group a bigger size, choosing the upgrade with the most extra correct answers per extra check.
+    pub fn table(&self, target: f64) -> Vec<usize> {
+        self.table_array(target).to_vec()
     }
 }
 

@@ -35,7 +35,14 @@ impl Metric {
     pub fn distance_n<const N: usize>(self, q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
         match self {
             Metric::Cos => dot_n(q, xs).map(|s| 1.0 - s),
-            Metric::Ip => dot_n(q, xs).map(|s| -s),
+            Metric::Ip => {
+                let mut out = dot_n(q, xs);
+                for r in 0..N {
+                    let s = if out[r].is_finite() { out[r] } else { dot_f64(q, xs[r]) };
+                    out[r] = -s;
+                }
+                out
+            }
             Metric::L2 => l2sq_n(q, xs),
         }
     }
@@ -45,10 +52,19 @@ impl Metric {
     pub fn distance(self, q: &[f32], x: &[f32]) -> f32 {
         match self {
             Metric::Cos => 1.0 - dot(q, x),
-            Metric::Ip => -dot(q, x),
+            Metric::Ip => {
+                let s = dot(q, x);
+                -(if s.is_finite() { s } else { dot_f64(q, x) })
+            }
             Metric::L2 => l2sq(q, x),
         }
     }
+}
+
+/// Overflow-safe f64 fallback used only when `f32` dot product overflows to non-finite on finite inputs.
+#[cold]
+fn dot_f64(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum::<f64>() as f32
 }
 
 /// Lanes per accumulator block: 16 running sums = four 4-lane vector registers on Apple chips.
@@ -66,8 +82,8 @@ pub fn l2sq(a: &[f32], b: &[f32]) -> f32 {
     l2sq_n(a, [b])[0]
 }
 
-/// `dot(q, x)` for several rows side by side. Each row keeps 16 running sums: number i goes into sum i mod 16 by
-/// a fused multiply-add, the sums are added pairwise (sum j + sum j+8, then + j+4, j+2, j+1), and the numbers past
+/// `dot(q, x)` for several rows side by side. Each row keeps 16 running sums: number `i` goes into sum `i mod 16` by
+/// a fused multiply-add, the sums are added pairwise (`sum j + sum j+8`, then `+ j+4`, `j+2`, `j+1`), and the numbers past
 /// the last full block of 16 are multiply-added onto the result one by one. Several rows at once give the chip
 /// independent work while each multiply-add finishes; every row's numbers are the same to the last bit.
 #[inline]
@@ -75,6 +91,11 @@ pub fn dot_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
     let n = q.len();
     assert!(xs.iter().all(|x| x.len() == n), "rows must have the question's length");
     let blocks = n / LANES;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
+        return unsafe { avx2_fma_dot_or_l2_n::<N, false>(q, xs, blocks) };
+    }
     let mut out = blocks_n(q, xs, blocks, false);
     for r in 0..N {
         for i in blocks * LANES..n {
@@ -90,12 +111,71 @@ pub fn l2sq_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
     let n = q.len();
     assert!(xs.iter().all(|x| x.len() == n), "rows must have the question's length");
     let blocks = n / LANES;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
+        return unsafe { avx2_fma_dot_or_l2_n::<N, true>(q, xs, blocks) };
+    }
     let mut out = blocks_n(q, xs, blocks, true);
     for r in 0..N {
         for i in blocks * LANES..n {
             let t = q[i] - xs[r][i];
             out[r] = t.mul_add(t, out[r]);
         }
+    }
+    out
+}
+
+/// Runtime-dispatched x86_64 AVX2 + FMA kernel for both full 16-lane blocks and scalar tail.
+/// Keeps the tail inside `#[target_feature(enable = "avx2,fma")]` so `mul_add` lowers to hardware `vfmadd231ss`
+/// instead of `libm::fmaf`, while matching `portable::dot`/`portable::l2sq` and ARM NEON bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_fma_dot_or_l2_n<const N: usize, const SQ: bool>(
+    q: &[f32],
+    xs: [&[f32]; N],
+    blocks: usize,
+) -> [f32; N] {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let mut out = [0f32; N];
+    let mut acc = [[_mm256_setzero_ps(); 2]; N];
+    let qp = q.as_ptr();
+    for c in 0..blocks {
+        let o = c * LANES;
+        let x0 = _mm256_loadu_ps(qp.add(o));
+        let x1 = _mm256_loadu_ps(qp.add(o + 8));
+        for r in 0..N {
+            let yp = xs[r].as_ptr().add(o);
+            let y0 = _mm256_loadu_ps(yp);
+            let y1 = _mm256_loadu_ps(yp.add(8));
+            if SQ {
+                let t0 = _mm256_sub_ps(x0, y0);
+                let t1 = _mm256_sub_ps(x1, y1);
+                acc[r][0] = _mm256_fmadd_ps(t0, t0, acc[r][0]);
+                acc[r][1] = _mm256_fmadd_ps(t1, t1, acc[r][1]);
+            } else {
+                acc[r][0] = _mm256_fmadd_ps(x0, y0, acc[r][0]);
+                acc[r][1] = _mm256_fmadd_ps(x1, y1, acc[r][1]);
+            }
+        }
+    }
+    for r in 0..N {
+        // Pairwise reduction matching `portable::sum_lanes`:
+        // j + (j+8), then j + (j+4), then j + (j+2), then 0 + 1.
+        let v8 = _mm256_add_ps(acc[r][0], acc[r][1]);
+        let v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps::<1>(v8));
+        let v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+        let mut s = _mm_cvtss_f32(_mm_add_ss(v2, _mm_shuffle_ps::<1>(v2, v2)));
+        for i in blocks * LANES..n {
+            if SQ {
+                let t = *qp.add(i) - *xs[r].as_ptr().add(i);
+                s = t.mul_add(t, s);
+            } else {
+                s = (*qp.add(i)).mul_add(*xs[r].as_ptr().add(i), s);
+            }
+        }
+        out[r] = s;
     }
     out
 }
@@ -202,12 +282,13 @@ pub(crate) mod portable {
 }
 
 /// Scale a vector to length 1 in place (left as is if it is all zeros).
+/// Uses f64 accumulation so large-magnitude f32 vectors (e.g. 1e22) never overflow to infinity.
 pub fn normalize(x: &mut [f32]) {
-    let n = dot(x, x).sqrt();
-    if n > 0.0 {
+    let n = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    if n > 0.0 && n.is_finite() {
         let inv = 1.0 / n;
         for v in x.iter_mut() {
-            *v *= inv;
+            *v = (*v as f64 * inv) as f32;
         }
     }
 }

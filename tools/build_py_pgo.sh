@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")/.."
 PROF=$(mktemp -d)
 LLVM="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
-# .cargo/config.toml's flags are replaced by RUSTFLAGS, so the chip's own instructions are asked for again here
+# Enable native CPU instructions + PGO instrumentation for local maximum-speed builds.
 RUSTFLAGS="-C target-cpu=native -C profile-generate=$PROF" tools/build_py.sh
 .venv/bin/python -I tools/pgo_workload.py
 "$LLVM/llvm-profdata" merge -o "$PROF/merged.profdata" "$PROF"

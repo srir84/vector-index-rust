@@ -1,166 +1,233 @@
-//! Python package for vindex: numpy in, numpy out. A thin wrapper; all logic lives in the `vindex` crate.
+//! Python bindings for `vindex`: NumPy in, NumPy out. All index logic lives in the `vindex` crate.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::PyValueError;
+use numpy::{Element, IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+#[cfg(feature = "research")]
+use numpy::PyArray1;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use ::vindex::{Codes, Graph, Metric, Prepared, Store};
+use pyo3::types::{PyDict, PyList};
+use rayon::ThreadPool;
+use ::vindex::Metric;
 
 fn metric_of(name: &str) -> PyResult<Metric> {
     Metric::from_name(name).ok_or_else(|| PyValueError::new_err(format!("unknown metric {name:?}: use cos, ip or l2")))
 }
 
-/// Search a supplied map (`nbrs`: n x slots, `deg`: n) with full numbers and a fixed list size, from `entry`.
-/// Returns (ids, dists, checks per question) — a checking helper for step 2.
-#[pyfunction]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn debug_search_graph<'py>(
-    py: Python<'py>,
-    metric: &str,
-    x: PyReadonlyArray2<'py, f32>,
-    nbrs: PyReadonlyArray2<'py, u32>,
-    deg: PyReadonlyArray1<'py, u32>,
-    entry: u32,
-    q: PyReadonlyArray2<'py, f32>,
-    list_size: usize,
-    k: usize,
-) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<u64>>)> {
-    let m = metric_of(metric)?;
-    if k == 0 {
-        return Err(PyValueError::new_err("k must be at least 1"));
-    }
-    let (x, nbrs, deg, q) = (x.as_array(), nbrs.as_array(), deg.as_array(), q.as_array());
-    let (n, d, slots) = (x.nrows(), x.ncols(), nbrs.ncols());
-    if nbrs.nrows() != n || deg.len() != n || q.ncols() != d {
-        return Err(PyValueError::new_err("x, nbrs, deg and q do not fit together"));
-    }
-    let mut store = Store::ram(d, n);
-    for (i, r) in x.rows().into_iter().enumerate() {
-        store.set(i, &r.to_vec());
-    }
-    let g = Graph::from_parts(nbrs.iter().copied().collect(), deg.to_vec(), slots);
-    let qv: Vec<f32> = q.iter().copied().collect();
-    let nq = q.nrows();
-    let (ids, dists, checks) =
-        py.detach(|| ::vindex::debug::search_full_fixed(&g, &store, m, entry, &qv, list_size, k));
-    Ok((
-        Array2::from_shape_vec((nq, k), ids).expect("shape").into_pyarray(py),
-        Array2::from_shape_vec((nq, k), dists).expect("shape").into_pyarray(py),
-        checks.into_pyarray(py),
-    ))
-}
-
-/// Distances from every row of `q` to every row of `x` (debug and checking helper).
-#[pyfunction]
-fn debug_distances<'py>(
-    py: Python<'py>,
-    metric: &str,
-    q: PyReadonlyArray2<'py, f32>,
-    x: PyReadonlyArray2<'py, f32>,
-) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    let m = metric_of(metric)?;
-    let (q, x) = (q.as_array(), x.as_array());
-    if q.ncols() != x.ncols() {
-        return Err(PyValueError::new_err("q and x need the same number of columns"));
-    }
-    let mut out = Array2::<f32>::zeros((q.nrows(), x.nrows()));
-    for (i, qr) in q.rows().into_iter().enumerate() {
-        let qs = qr.to_vec();
-        for (j, xr) in x.rows().into_iter().enumerate() {
-            out[[i, j]] = m.distance(&qs, &xr.to_vec());
-        }
-    }
-    Ok(out.into_pyarray(py))
-}
-
-/// Train 1-byte copies on `x`, encode `x`, and return (low, step, codes, distances from each row of `q`
-/// to each copy) — a checking helper for step 1.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn debug_codes<'py>(
-    py: Python<'py>,
-    metric: &str,
-    x: PyReadonlyArray2<'py, f32>,
-    q: PyReadonlyArray2<'py, f32>,
-) -> PyResult<(
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, PyArray2<u8>>,
-    Bound<'py, PyArray2<f32>>,
-)> {
-    let m = metric_of(metric)?;
-    let (x, q) = (x.as_array(), q.as_array());
-    let d = x.ncols();
-    let rows: Vec<Vec<f32>> = x.rows().into_iter().map(|r| r.to_vec()).collect();
-    let mut c = Codes::train(rows.iter().map(|r| r.as_slice()), d, m, rows.len());
-    for (i, r) in rows.iter().enumerate() {
-        c.set(i, r);
-    }
-    let mut dist = Array2::<f32>::zeros((q.nrows(), rows.len()));
-    let mut p = Prepared::default();
-    for (i, qr) in q.rows().into_iter().enumerate() {
-        c.prepare(&qr.to_vec(), &mut p);
-        for j in 0..rows.len() {
-            dist[[i, j]] = c.distance(&p, j);
-        }
-    }
-    let codes = Array2::from_shape_vec((rows.len(), d), c.data.clone()).expect("shape");
-    Ok((
-        c.low.clone().into_pyarray(py),
-        c.step.clone().into_pyarray(py),
-        codes.into_pyarray(py),
-        dist.into_pyarray(py),
-    ))
-}
-
-#[pymodule]
-#[pyo3(name = "vindex")]
-fn vindex_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(debug_distances, m)?)?;
-    m.add_function(wrap_pyfunction!(debug_codes, m)?)?;
-    m.add_function(wrap_pyfunction!(debug_search_graph, m)?)?;
-    m.add_class::<PyIndex>()?;
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------- the index
-
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-use numpy::PyReadonlyArray1 as Arr1;
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::types::{PyDict, PyList};
-use rayon::ThreadPool;
-
 fn to_py(e: ::vindex::Error) -> PyErr {
     PyValueError::new_err(e.0)
 }
 
-fn rows_of(a: &PyReadonlyArray2<'_, f32>) -> Vec<f32> {
-    a.as_array().iter().copied().collect()
+/// Normalize a 2D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `(rows, cols, Vec<T>)`
+/// before releasing the GIL. Rejects wrong dtypes without silent casting, converts Fortran/strided/unaligned
+/// views safely in NumPy via `np.require(..., requirements=("C", "A"))`, and prevents concurrent Python races.
+fn extract_c_2d<'py, T: Element + Copy>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    what: &str,
+) -> PyResult<(usize, usize, Vec<T>)> {
+    let np = py.import("numpy")?;
+    let ndarray = np.getattr("ndarray")?;
+    if !obj.is_instance(&ndarray)? {
+        return Err(PyTypeError::new_err(format!("{what} must be a 2D numpy {dtype_name} array")));
+    }
+    let dt = obj.getattr("dtype")?.getattr("name")?.extract::<String>()?;
+    if dt != dtype_name {
+        return Err(PyTypeError::new_err(format!("{what} must have dtype {dtype_name}, got {dt}")));
+    }
+    let ndim: usize = obj.getattr("ndim")?.extract()?;
+    if ndim != 2 {
+        return Err(PyTypeError::new_err(format!("{what} must be a 2D numpy {dtype_name} array, got {ndim}D")));
+    }
+    let req = np.call_method1("require", (obj, py.None(), ("C", "A")))?;
+    let arr: PyReadonlyArray2<'py, T> = req.extract()?;
+    let shape = arr.as_array().dim();
+    let data = arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?
+        .to_vec();
+    Ok((shape.0, shape.1, data))
+}
+
+/// Normalize a 1D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `Vec<T>` before releasing the GIL.
+fn extract_c_1d<'py, T: Element + Copy>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    what: &str,
+) -> PyResult<Vec<T>> {
+    let np = py.import("numpy")?;
+    let ndarray = np.getattr("ndarray")?;
+    if !obj.is_instance(&ndarray)? {
+        return Err(PyTypeError::new_err(format!("{what} must be a 1D numpy {dtype_name} array")));
+    }
+    let dt = obj.getattr("dtype")?.getattr("name")?.extract::<String>()?;
+    if dt != dtype_name {
+        return Err(PyTypeError::new_err(format!("{what} must have dtype {dtype_name}, got {dt}")));
+    }
+    let ndim: usize = obj.getattr("ndim")?.extract()?;
+    if ndim != 1 {
+        return Err(PyTypeError::new_err(format!("{what} must be a 1D numpy {dtype_name} array, got {ndim}D")));
+    }
+    let req = np.call_method1("require", (obj, py.None(), ("C", "A")))?;
+    let arr: PyReadonlyArray1<'py, T> = req.extract()?;
+    let data = arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?
+        .to_vec();
+    Ok(data)
 }
 
 fn id_of(id: i64) -> PyResult<u64> {
     u64::try_from(id).map_err(|_| PyValueError::new_err("ids must be non-negative"))
 }
 
-/// The vector index. `Index(dim, metric="cos", **settings)`; settings as in DESIGN.md (e.g. r=32, code_bits=8).
+#[cfg(feature = "research")]
+mod research {
+    use super::*;
+    use ::vindex::codes::{Codes, Prepared};
+
+    /// Search a supplied graph with full vectors and a fixed list size (validation helper).
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn debug_search_graph<'py>(
+        py: Python<'py>,
+        metric: &str,
+        x: &Bound<'py, PyAny>,
+        nbrs: &Bound<'py, PyAny>,
+        deg: &Bound<'py, PyAny>,
+        entry: u32,
+        q: &Bound<'py, PyAny>,
+        list_size: usize,
+        k: usize,
+    ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<u64>>)> {
+        let m = metric_of(metric)?;
+        if k == 0 {
+            return Err(PyValueError::new_err("k must be at least 1"));
+        }
+        let (n, d, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        let (nr, slots, nbrsv) = extract_c_2d::<u32>(py, nbrs, "uint32", "nbrs")?;
+        let degv = extract_c_1d::<u32>(py, deg, "uint32", "deg")?;
+        let (nq, qd, qv) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+        if n == 0 || d == 0 || nr != n || degv.len() != n || qd != d {
+            return Err(PyValueError::new_err("x, nbrs, deg and q do not fit together"));
+        }
+        if (entry as usize) >= n
+            || degv.iter().any(|&g| g as usize > slots)
+            || nbrsv.iter().any(|&v| v as usize >= n)
+        {
+            return Err(PyValueError::new_err("entry, deg, or nbrs contains an out-of-range index"));
+        }
+        let (ids, dists, checks) = py.detach(|| {
+            ::vindex::debug::search_full_fixed(&xv, d, nbrsv, degv, slots, m, entry, &qv, list_size, k)
+        });
+        Ok((
+            Array2::from_shape_vec((nq, k), ids).expect("shape").into_pyarray(py),
+            Array2::from_shape_vec((nq, k), dists).expect("shape").into_pyarray(py),
+            checks.into_pyarray(py),
+        ))
+    }
+
+    /// Pairwise distances from every row of `q` to every row of `x` (validation helper).
+    #[pyfunction]
+    pub fn debug_distances<'py>(
+        py: Python<'py>,
+        metric: &str,
+        q: &Bound<'py, PyAny>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let m = metric_of(metric)?;
+        let (nq, qd, qv) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+        let (nx, xd, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        if qd != xd {
+            return Err(PyValueError::new_err("q and x need the same number of columns"));
+        }
+        let mut out = Array2::<f32>::zeros((nq, nx));
+        if qd > 0 {
+            for i in 0..nq {
+                let qs = &qv[i * qd..(i + 1) * qd];
+                for j in 0..nx {
+                    out[[i, j]] = m.distance(qs, &xv[j * xd..(j + 1) * xd]);
+                }
+            }
+        }
+        Ok(out.into_pyarray(py))
+    }
+
+    /// Train 8-bit codes on `x` and compute distances from `q` (validation helper).
+    #[pyfunction]
+    #[allow(clippy::type_complexity)]
+    pub fn debug_codes<'py>(
+        py: Python<'py>,
+        metric: &str,
+        x: &Bound<'py, PyAny>,
+        q: &Bound<'py, PyAny>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray2<u8>>,
+        Bound<'py, PyArray2<f32>>,
+    )> {
+        let m = metric_of(metric)?;
+        let (nx, d, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        let (nq, qd, qv) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+        if d == 0 || qd != d {
+            return Err(PyValueError::new_err("q and x need the same non-zero number of columns"));
+        }
+        let mut c = Codes::train(xv.chunks_exact(d), d, m, nx);
+        for (i, r) in xv.chunks_exact(d).enumerate() {
+            c.set(i, r);
+        }
+        let mut dist = Array2::<f32>::zeros((nq, nx));
+        let mut p = Prepared::default();
+        for (i, qr) in qv.chunks_exact(d).enumerate() {
+            c.prepare(qr, &mut p);
+            for j in 0..nx {
+                dist[[i, j]] = c.distance(&p, j);
+            }
+        }
+        let codes = Array2::from_shape_vec((nx, d), c.data.clone()).expect("shape");
+        Ok((
+            c.low.clone().into_pyarray(py),
+            c.step.clone().into_pyarray(py),
+            codes.into_pyarray(py),
+            dist.into_pyarray(py),
+        ))
+    }
+}
+
+#[pymodule]
+#[pyo3(name = "_vindex")]
+fn vindex_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(feature = "research")]
+    {
+        m.add_function(wrap_pyfunction!(research::debug_distances, m)?)?;
+        m.add_function(wrap_pyfunction!(research::debug_codes, m)?)?;
+        m.add_function(wrap_pyfunction!(research::debug_search_graph, m)?)?;
+    }
+    m.add_class::<PyIndex>()?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}
+
+/// Embedded vector index safe to share across Python threads.
 ///
-/// Safe to share between Python threads: searches run side by side; a change (build, add, delete, update,
-/// learn_effort) waits until running searches finish, and searches wait for a running change. The lock is only
-/// ever taken while Python's own lock is released, so the two cannot deadlock.
+/// Searches run concurrently under a shared read lock; mutations (`build`, `add`, `delete`,
+/// `update`, `adapt_queries`, `save`) take an exclusive write lock. All locks are acquired
+/// only after releasing the GIL so Python and Rust locks cannot deadlock.
 #[pyclass(name = "Index", frozen)]
 struct PyIndex {
     dim: usize,
     inner: RwLock<::vindex::Index>,
     pools: Mutex<HashMap<usize, Arc<ThreadPool>>>,
-    /// The index's build progress, kept outside the lock so it can be read while a build holds it.
+    /// Build progress handle kept outside the RwLock so it can be polled while `build` runs.
     progress: Arc<::vindex::Progress>,
 }
 
-/// The spot checks' report as a dict: one accuracy estimate per kind of search, plus what they cost.
 fn spot_dict<'py>(py: Python<'py>, r: &::vindex::SpotReport) -> PyResult<Bound<'py, PyDict>> {
     let acc = PyDict::new(py);
     for e in &r.estimates {
@@ -168,6 +235,7 @@ fn spot_dict<'py>(py: Python<'py>, r: &::vindex::SpotReport) -> PyResult<Bound<'
         g.set_item("questions", e.questions)?;
         g.set_item("accuracy", e.accuracy)?;
         g.set_item("margin", e.margin)?;
+        g.set_item("p10", e.p10)?;
         acc.set_item(&e.label, g)?;
     }
     let d = PyDict::new(py);
@@ -181,7 +249,6 @@ fn spot_dict<'py>(py: Python<'py>, r: &::vindex::SpotReport) -> PyResult<Bound<'
     Ok(d)
 }
 
-/// A tuning record as a dict.
 fn tuning_dict<'py>(py: Python<'py>, t: &::vindex::Tuning) -> PyResult<Bound<'py, PyDict>> {
     let trials = PyList::empty(py);
     for tr in &t.trials {
@@ -212,13 +279,42 @@ fn tuning_dict<'py>(py: Python<'py>, t: &::vindex::Tuning) -> PyResult<Bound<'py
     Ok(d)
 }
 
+fn suggestions_list<'py>(
+    py: Python<'py>,
+    list: &[::vindex::Suggestion],
+    trial: Option<&::vindex::Tuning>,
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for s in list {
+        let d = PyDict::new(py);
+        d.set_item("kind", s.kind)?;
+        d.set_item("what", &s.what)?;
+        d.set_item("why", &s.why)?;
+        let st = PyDict::new(py);
+        for (k, v) in &s.settings {
+            st.set_item(k, v)?;
+        }
+        d.set_item("settings", st)?;
+        d.set_item("use_checked_questions", s.use_checked_questions)?;
+        d.set_item("now", s.now)?;
+        d.set_item("after", s.after)?;
+        if s.kind == "rebuild" {
+            if let Some(t) = trial {
+                d.set_item("trial", tuning_dict(py, t)?)?;
+            }
+        }
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
 fn broken() -> PyErr {
     PyRuntimeError::new_err("an earlier internal error left this index in an unknown state; load or build it again")
 }
 
 impl PyIndex {
     fn wrap(inner: ::vindex::Index) -> Self {
-        PyIndex { dim: inner.dim, progress: inner.progress.clone(), inner: RwLock::new(inner), pools: Mutex::new(HashMap::new()) }
+        PyIndex { dim: inner.dim(), progress: inner.progress(), inner: RwLock::new(inner), pools: Mutex::new(HashMap::new()) }
     }
 
     fn read(&self) -> PyResult<RwLockReadGuard<'_, ::vindex::Index>> {
@@ -230,6 +326,9 @@ impl PyIndex {
     }
 
     fn pool(&self, threads: usize) -> PyResult<Arc<ThreadPool>> {
+        if threads == 0 {
+            return Err(PyValueError::new_err("threads must be at least 1"));
+        }
         let mut pools = self.pools.lock().map_err(|_| PyValueError::new_err("thread pool lock poisoned"))?;
         if let Some(p) = pools.get(&threads) {
             return Ok(p.clone());
@@ -240,6 +339,9 @@ impl PyIndex {
                 .build()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
+        if pools.len() >= 8 {
+            pools.clear();
+        }
         pools.insert(threads, p.clone());
         Ok(p)
     }
@@ -268,25 +370,52 @@ impl PyIndex {
         Ok(PyIndex::wrap(::vindex::Index::new(dim, metric_of(metric)?, s).map_err(to_py)?))
     }
 
-    /// Build from items `x` (n x dim, float32) with ids `ids` (n, non-negative). Uses all cores unless `threads` is set.
-    #[pyo3(signature = (x, ids, train_questions=None, threads=None, order=None))]
+    /// Build from `(n, dim)` float32 vectors `x`. `ids` defaults to `0..n`.
+    /// `train_queries` (alias: `train_questions`) is optional: when provided with `tune="auto"` (default),
+    /// the index self-tunes automatically; when omitted, builds immediately for Day-0 search.
+    #[pyo3(signature = (x, ids=None, train_queries=None, threads=None, order=None, *, train_questions=None))]
+    #[allow(clippy::too_many_arguments)]
     fn build(
         &self,
         py: Python<'_>,
-        x: PyReadonlyArray2<'_, f32>,
-        ids: Arr1<'_, i64>,
-        train_questions: Option<PyReadonlyArray2<'_, f32>>,
+        x: &Bound<'_, PyAny>,
+        ids: Option<&Bound<'_, PyAny>>,
+        train_queries: Option<&Bound<'_, PyAny>>,
         threads: Option<usize>,
-        order: Option<Arr1<'_, i64>>,
+        order: Option<&Bound<'_, PyAny>>,
+        train_questions: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        self.check_cols(x.as_array().ncols(), "x")?;
-        if let Some(t) = &train_questions {
-            self.check_cols(t.as_array().ncols(), "train_questions")?;
-        }
-        let xv = rows_of(&x);
-        let idv: Vec<u64> = ids.as_array().iter().map(|&i| id_of(i)).collect::<PyResult<_>>()?;
-        let tq = train_questions.as_ref().map(rows_of);
-        let ord: Option<Vec<u32>> = order.map(|o| o.as_array().iter().map(|&v| v as u32).collect());
+        let train_q = match (train_queries, train_questions) {
+            (Some(_), Some(_)) => return Err(PyValueError::new_err("pass train_queries or train_questions, not both")),
+            (Some(q), None) | (None, Some(q)) => Some(q),
+            (None, None) => None,
+        };
+        let (n, x_cols, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        self.check_cols(x_cols, "x")?;
+        let tq = match train_q {
+            Some(t) => {
+                let (_, tc, tv) = extract_c_2d::<f32>(py, t, "float32", "train_queries")?;
+                self.check_cols(tc, "train_queries")?;
+                Some(tv)
+            }
+            None => None,
+        };
+        let idv: Vec<u64> = match ids {
+            Some(a) => extract_c_1d::<i64>(py, a, "int64", "ids")?
+                .into_iter()
+                .map(id_of)
+                .collect::<PyResult<_>>()?,
+            None => (0..n as u64).collect(),
+        };
+        let ord: Option<Vec<u32>> = match order {
+            Some(o) => Some(
+                extract_c_1d::<i64>(py, o, "int64", "order")?
+                    .into_iter()
+                    .map(|v| u32::try_from(v).map_err(|_| PyValueError::new_err("order entries must fit in u32")))
+                    .collect::<PyResult<Vec<u32>>>()?,
+            ),
+            None => None,
+        };
         let pool = match threads {
             Some(t) => Some(self.pool(t)?),
             None => None,
@@ -302,47 +431,139 @@ impl PyIndex {
         })
     }
 
-    /// Search: returns (ids, distances, checks per question). Give `list_size` (fixed effort) or `target` (learned effort).
+    /// Search for the `k` closest items. Accepts either a 2D `(nq, dim)` batch or a 1D `(dim,)` single query.
+    /// When neither `list_size` nor `target` is given, uses `target=0.95` if calibrated, else `list_size=max(100, k)`.
     #[pyo3(signature = (q, k=10, list_size=None, target=None, threads=1))]
-    #[allow(clippy::type_complexity)]
     fn search<'py>(
         &self,
         py: Python<'py>,
-        q: PyReadonlyArray2<'py, f32>,
+        q: &Bound<'py, PyAny>,
         k: usize,
         list_size: Option<usize>,
         target: Option<f64>,
         threads: usize,
-    ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<u64>>)> {
-        let effort = match (list_size, target) {
-            (Some(l), None) => ::vindex::Effort::List(l),
-            (None, Some(t)) => ::vindex::Effort::Target(t),
-            (None, None) => ::vindex::Effort::Target(0.95),
+    ) -> PyResult<Py<PyAny>> {
+        if threads == 0 {
+            return Err(PyValueError::new_err("threads must be at least 1"));
+        }
+        let explicit_effort = match (list_size, target) {
+            (Some(l), None) => Some(::vindex::Effort::List(l)),
+            (None, Some(t)) => Some(::vindex::Effort::Target(t)),
+            (None, None) => None,
             _ => return Err(PyValueError::new_err("give list_size or target, not both")),
         };
-        self.check_cols(q.as_array().ncols(), "q")?;
-        let nq = q.as_array().nrows();
-        let qv = rows_of(&q);
-        // one thread: on the calling thread itself, so searches from several Python threads run side by side
-        let pool = if threads > 1 { Some(self.pool(threads)?) } else { None };
+
+        let np = py.import("numpy")?;
+        let ndarray = np.getattr("ndarray")?;
+        if !q.is_instance(&ndarray)? {
+            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
+        }
+        let ndim: usize = q.getattr("ndim")?.extract()?;
+        let (is_1d, nq, qv) = match ndim {
+            2 => {
+                let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+                self.check_cols(cols, "q")?;
+                (false, rows, data)
+            }
+            1 => {
+                let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
+                if data.len() != self.dim {
+                    return Err(PyValueError::new_err(format!("q has {} elements; this index has {}", data.len(), self.dim)));
+                }
+                (true, 1, data)
+            }
+            _ => return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array")),
+        };
+
+        let pool = if threads > 1 && !is_1d { Some(self.pool(threads)?) } else { None };
         let out = py.detach(|| {
             let g = self.read()?;
             let inner: &::vindex::Index = &g;
+            let effort = explicit_effort.unwrap_or_else(|| {
+                if inner.has_learned_effort() {
+                    ::vindex::Effort::Target(0.95)
+                } else {
+                    ::vindex::Effort::List(100.max(k))
+                }
+            });
             match pool {
                 Some(p) => p.install(|| inner.search(&qv, k, effort)),
                 None => inner.search_here(&qv, k, effort),
             }
             .map_err(to_py)
         })?;
-        Ok((
-            Array2::from_shape_vec((nq, k), out.ids).expect("shape").into_pyarray(py),
-            Array2::from_shape_vec((nq, k), out.dists).expect("shape").into_pyarray(py),
-            out.checks.into_pyarray(py),
-        ))
+
+        if is_1d {
+            let tup = (
+                out.ids.into_pyarray(py),
+                out.dists.into_pyarray(py),
+                out.checks.first().copied().unwrap_or(0),
+            );
+            Ok(tup.into_pyobject(py)?.into_any().unbind())
+        } else {
+            let tup = (
+                Array2::from_shape_vec((nq, k), out.ids).expect("shape").into_pyarray(py),
+                Array2::from_shape_vec((nq, k), out.dists).expect("shape").into_pyarray(py),
+                out.checks.into_pyarray(py),
+            );
+            Ok(tup.into_pyobject(py)?.into_any().unbind())
+        }
     }
 
-    /// Group the items into buckets of about `per_bucket` items, for `search_buckets` (part 5). `eta`: the weight on
-    /// coding errors along each item (1: plain; None: ScaNN's default for the item size).
+    /// Adapt an already-built index to real query traffic without rebuilding the base graph:
+    /// detects OOD shift, wires query-guided and popular-node hub links when warranted,
+    /// and calibrates the per-query effort table on a disjoint slice of `queries`.
+    #[pyo3(signature = (queries, threads=None))]
+    fn adapt_queries<'py>(
+        &self,
+        py: Python<'py>,
+        queries: &Bound<'py, PyAny>,
+        threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (_, q_cols, qv) = extract_c_2d::<f32>(py, queries, "float32", "queries")?;
+        self.check_cols(q_cols, "queries")?;
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        let rep = py.detach(|| {
+            let mut g = self.write()?;
+            let inner: &mut ::vindex::Index = &mut g;
+            match pool {
+                Some(p) => p.install(|| inner.adapt_queries(&qv)),
+                None => inner.adapt_queries(&qv),
+            }
+            .map_err(to_py)
+        })?;
+        let d = PyDict::new(py);
+        d.set_item("ood_ratio", rep.ood_ratio)?;
+        d.set_item("question_links", rep.question_links)?;
+        d.set_item("question_link_items", rep.question_link_items)?;
+        d.set_item("popular_items", rep.popular_items)?;
+        d.set_item("effort_questions", rep.effort_questions)?;
+        Ok(d)
+    }
+
+    /// Explicitly refresh query-guided links from stored training queries.
+    #[pyo3(signature = (threads=None))]
+    fn refresh_query_links(&self, py: Python<'_>, threads: Option<usize>) -> PyResult<u64> {
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        py.detach(|| {
+            let mut g = self.write()?;
+            let inner: &mut ::vindex::Index = &mut g;
+            match pool {
+                Some(p) => p.install(|| inner.refresh_query_links()),
+                None => inner.refresh_query_links(),
+            }
+            .map_err(to_py)
+        })
+    }
+
+    /// Group items into buckets for experimental bucket search (`research` feature only).
+    #[cfg(feature = "research")]
     #[pyo3(signature = (per_bucket=300, eta=None, threads=None, rounds=10, per_centre=64))]
     fn build_buckets(
         &self,
@@ -369,22 +590,24 @@ impl PyIndex {
         })
     }
 
-    /// Search with the buckets: the `n_probe` nearest buckets scanned by their codes, the `pool` best re-checked with
-    /// the full numbers. Returns (ids, distances, checks per question), as `search`.
+    /// Search with experimental buckets (`research` feature only).
+    #[cfg(feature = "research")]
     #[pyo3(signature = (q, k=10, n_probe=8, pool=100, threads=1))]
     #[allow(clippy::type_complexity)]
     fn search_buckets<'py>(
         &self,
         py: Python<'py>,
-        q: PyReadonlyArray2<'py, f32>,
+        q: &Bound<'py, PyAny>,
         k: usize,
         n_probe: usize,
         pool: usize,
         threads: usize,
     ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<u64>>)> {
-        self.check_cols(q.as_array().ncols(), "q")?;
-        let nq = q.as_array().nrows();
-        let qv = rows_of(&q);
+        if threads == 0 {
+            return Err(PyValueError::new_err("threads must be at least 1"));
+        }
+        let (nq, cols, qv) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+        self.check_cols(cols, "q")?;
         let pool_t = if threads > 1 { Some(self.pool(threads)?) } else { None };
         let out = py.detach(|| {
             let g = self.read()?;
@@ -402,63 +625,74 @@ impl PyIndex {
         ))
     }
 
-    /// Save to a folder (created if needed).
+    /// Save to a folder (created if needed). Acquires write lock so concurrent saves cannot clobber temp files.
     fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
-        py.detach(|| self.read()?.save(&path).map_err(to_py))
+        py.detach(|| self.write()?.save(&path).map_err(to_py))
     }
 
-    /// Load an index saved with `save`. numbers="ram" (search and change) or "ssd" (search only; the full numbers
-    /// stay in the file and are read when needed).
+    /// Load a saved index folder. `vectors="ram"` (default) supports search + mutation; `vectors="ssd"` maps
+    /// full vectors read-only (`numbers` is accepted as an alias for `vectors`).
     #[staticmethod]
-    #[pyo3(signature = (path, numbers="ram"))]
-    fn load(py: Python<'_>, path: std::path::PathBuf, numbers: &str) -> PyResult<Self> {
-        let mode = match numbers {
+    #[pyo3(signature = (path, vectors=None, *, numbers=None))]
+    fn load(py: Python<'_>, path: std::path::PathBuf, vectors: Option<&str>, numbers: Option<&str>) -> PyResult<Self> {
+        let storage = match (vectors, numbers) {
+            (Some(_), Some(_)) => return Err(PyValueError::new_err("pass vectors or numbers, not both")),
+            (Some(v), None) | (None, Some(v)) => v,
+            (None, None) => "ram",
+        };
+        let mode = match storage {
             "ram" => ::vindex::Numbers::Ram,
             "ssd" => ::vindex::Numbers::Ssd,
-            _ => return Err(PyValueError::new_err("numbers must be \"ram\" or \"ssd\"")),
+            _ => return Err(PyValueError::new_err("vectors must be \"ram\" or \"ssd\"")),
         };
         let inner = py.detach(|| ::vindex::Index::load(&path, mode)).map_err(to_py)?;
         Ok(PyIndex::wrap(inner))
     }
 
-    /// Add one item (its id must be new).
-    fn add(&self, py: Python<'_>, id: i64, x: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
-        let v: Vec<f32> = x.as_array().to_vec();
+    /// Add one item (its id must be new and non-negative).
+    fn add(&self, py: Python<'_>, id: i64, x: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_c_1d::<f32>(py, x, "float32", "x")?;
         let id = id_of(id)?;
         py.detach(|| self.write()?.add(id, &v).map_err(to_py))
     }
 
-    /// Delete one item; its neighbours are repaired right away.
+    /// Delete one item; its neighbours are repaired immediately.
     fn delete(&self, py: Python<'_>, id: i64) -> PyResult<()> {
         let id = id_of(id)?;
         py.detach(|| self.write()?.delete(id).map_err(to_py))
     }
 
-    /// Replace one item's numbers (same id).
-    fn update(&self, py: Python<'_>, id: i64, x: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
-        let v: Vec<f32> = x.as_array().to_vec();
+    /// Replace one item's vector (same id).
+    fn update(&self, py: Python<'_>, id: i64, x: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_c_1d::<f32>(py, x, "float32", "x")?;
         let id = id_of(id)?;
         py.detach(|| self.write()?.update(id, &v).map_err(to_py))
     }
 
-    /// Learn the effort table again from training questions, on the items the index holds now.
-    fn learn_effort(&self, py: Python<'_>, train_questions: PyReadonlyArray2<'_, f32>) -> PyResult<()> {
-        self.check_cols(train_questions.as_array().ncols(), "train_questions")?;
-        let tq = rows_of(&train_questions);
-        py.detach(|| {
-            self.write()?.learn_effort(&tq);
-            Ok(())
-        })
+    /// Calibrate the effort table from training queries on the current live items.
+    #[pyo3(signature = (train_queries=None, *, train_questions=None))]
+    fn learn_effort(
+        &self,
+        py: Python<'_>,
+        train_queries: Option<&Bound<'_, PyAny>>,
+        train_questions: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let raw = match (train_queries, train_questions) {
+            (Some(_), Some(_)) => return Err(PyValueError::new_err("pass train_queries or train_questions, not both")),
+            (Some(q), None) | (None, Some(q)) => q,
+            (None, None) => return Err(PyValueError::new_err("train_queries is required")),
+        };
+        let (_, cols, tq) = extract_c_2d::<f32>(py, raw, "float32", "train_queries")?;
+        self.check_cols(cols, "train_queries")?;
+        py.detach(|| self.read()?.learn_effort(&tq).map_err(to_py))
     }
 
-    /// The learned effort's list size per group for a target accuracy (hardest group first), and the group cut points.
+    /// List size per hardness bin (hardest first) and bin cut points for a target recall.
     fn effort_table(&self, py: Python<'_>, target: f64) -> PyResult<(Vec<usize>, Vec<f32>)> {
-        let t = py.detach(|| self.read().map(|g| g.learned().map(|e| (e.table(target), e.cuts.clone()))))?;
-        t.ok_or_else(|| PyValueError::new_err("this index has no learned effort"))
+        py.detach(|| self.read()?.effort_table(target).map_err(to_py))
     }
 
-    /// What a running build is doing: `phase` (a settings trial, or the build itself), `step`, and `done` of `total`
-    /// items linked (both 0 in steps that do not count). Safe to call from another thread while `build` runs.
+    /// Current build progress (`phase`, `step`, `done`, `total`). Safe to poll while `build` runs.
     fn build_progress<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let p = self.progress.now();
         let d = PyDict::new(py);
@@ -469,7 +703,7 @@ impl PyIndex {
         Ok(d)
     }
 
-    /// Bytes kept in memory, by part (links, numbers searched on, other, total), plus the full numbers that can stay on SSD.
+    /// Resident bytes kept in memory by component, plus full-vector bytes mapped from SSD in SSD mode.
     fn memory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = py.detach(|| self.read().map(|g| g.memory()))?;
         let d = PyDict::new(py);
@@ -482,9 +716,9 @@ impl PyIndex {
         Ok(d)
     }
 
-    /// Facts about the index (items, start, build checks, links per item, items with no links in, ...).
+    /// Graph and index health statistics.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let (s, changes, slots_used) = py.detach(|| self.read().map(|g| (g.stats(), g.changes, g.n_used)))?;
+        let (s, changes, slots_used) = py.detach(|| self.read().map(|g| (g.stats(), g.changes(), g.slots_used())))?;
         let d = PyDict::new(py);
         d.set_item("items", s.items)?;
         d.set_item("start", s.start)?;
@@ -504,11 +738,10 @@ impl PyIndex {
         Ok(d)
     }
 
-    /// What searches have done since the build or the last reset: counts, time, effort, and how unlike the items
-    /// the questions look (DESIGN.md section 13).
+    /// Live search telemetry: counts, latency percentiles, hardness distribution, drift, and spot-check status.
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (r, bins, ood, spot) =
-            py.detach(|| self.read().map(|g| (g.usage_report(), g.usage().bins, g.ood_ratio, g.spot_report())))?;
+            py.detach(|| self.read().map(|g| (g.usage_report(), g.usage().bins, g.ood_ratio(), g.spot_report())))?;
         let d = PyDict::new(py);
         d.set_item("calls", r.calls)?;
         d.set_item("questions", r.questions)?;
@@ -524,14 +757,14 @@ impl PyIndex {
         d.set_item("hardness", r.hardness)?;
         d.set_item("hardness_counts", bins.to_vec())?;
         d.set_item("hard_share", r.hard_share)?;
+        d.set_item("bin_drift", r.bin_drift)?;
         d.set_item("unlike_items", r.unlike_items)?;
         d.set_item("unlike_items_at_build", ood)?;
         d.set_item("spot_checks", spot_dict(py, &spot)?)?;
         Ok(d)
     }
 
-    /// Find the true answers of the questions the spot checks kept, by checking every item, and return the
-    /// accuracy estimates (DESIGN.md section 14). Searches from other threads continue meanwhile.
+    /// Grade queued spot-checked queries against exact brute-force search and return recall estimates.
     #[pyo3(signature = (threads=None))]
     fn audit<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyDict>> {
         let pool = match threads {
@@ -549,8 +782,7 @@ impl PyIndex {
         spot_dict(py, &r)
     }
 
-    /// Learn the effort table again from the spot-checked questions (at least 500); returns how many were used,
-    /// or None when there are too few. Searches continue meanwhile (DESIGN.md section 15).
+    /// Relearn the effort table from checked queries (at least 500); returns count used or None.
     #[pyo3(signature = (threads=None))]
     fn relearn_effort(&self, py: Python<'_>, threads: Option<usize>) -> PyResult<Option<usize>> {
         let pool = match threads {
@@ -567,15 +799,19 @@ impl PyIndex {
         })
     }
 
-    /// What the build's tuning tried and chose (DESIGN.md section 16), or None when it did not run.
+    /// Build-time tuning report, or None if `tune="off"`.
     fn tuning<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let t = py.detach(|| self.read().map(|g| g.tuning.clone()))?;
+        let t = py.detach(|| self.read().map(|g| g.tuning().cloned()))?;
         t.map(|t| tuning_dict(py, &t)).transpose()
     }
 
-    /// Rebuilds worth doing, and notes, from how the index is used (DESIGN.md section 17): a list of dicts with
-    /// "kind" ("rebuild" or "note"), "what", "why", "settings", "use_checked_questions", "now" and "after". The
-    /// settings trial needs 800 spot-checked questions; it builds several small indexes, so it takes a while.
+    /// Fast O(1) health diagnostics (tombstones, OOD shift, below-target recall). Safe in production.
+    fn diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = py.detach(|| self.read().map(|g| g.diagnostics()))?;
+        suggestions_list(py, &list, None)
+    }
+
+    /// Offline rebuild advisor: runs `diagnostics()` plus an expensive multi-trial settings search.
     #[pyo3(signature = (threads=None))]
     fn suggest<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyList>> {
         let pool = match threads {
@@ -590,32 +826,10 @@ impl PyIndex {
                 None => inner.suggest(),
             })
         })?;
-        let out = PyList::empty(py);
-        for s in &list {
-            let d = PyDict::new(py);
-            d.set_item("kind", s.kind)?;
-            d.set_item("what", &s.what)?;
-            d.set_item("why", &s.why)?;
-            let st = PyDict::new(py);
-            for (k, v) in &s.settings {
-                st.set_item(k, v)?;
-            }
-            d.set_item("settings", st)?;
-            d.set_item("use_checked_questions", s.use_checked_questions)?;
-            d.set_item("now", s.now)?;
-            d.set_item("after", s.after)?;
-            if s.kind == "rebuild" {
-                if let Some(t) = &trial {
-                    d.set_item("trial", tuning_dict(py, t)?)?;
-                }
-            }
-            out.append(d)?;
-        }
-        Ok(out)
+        suggestions_list(py, &list, trial.as_ref())
     }
 
-    /// The spot-checked questions (the last 2,000), one row each, as they were searched: sample questions that
-    /// look like real use, for a rebuild.
+    /// The most recently spot-checked queries (up to 2,000), one row each, for `adapt_queries()` or rebuilding.
     fn checked_questions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let (rows, flat) = py.detach(|| {
             self.read().map(|g| {
@@ -626,7 +840,7 @@ impl PyIndex {
         Ok(Array2::from_shape_vec((rows, self.dim), flat).expect("shape").into_pyarray(py))
     }
 
-    /// Start the usage counters again from zero.
+    /// Reset usage counters and spot-check tallies (checked queries in the window are kept).
     fn reset_usage(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.read().map(|g| g.reset_usage()))
     }

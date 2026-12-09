@@ -1,4 +1,4 @@
-//! Spot checks (part 2, DESIGN.md section 14): now and then a searched question is kept with the answers it
+//! Online recall spot checks: samples searched queries and compares returned results against exact ground truth.
 //! got; `Index::audit` later finds its true answers by checking every item, and the results add up to an
 //! accuracy estimate with a margin of error.
 //!
@@ -25,6 +25,7 @@ pub struct Sample {
     pub k: usize,
     pub effort: Effort,
     pub found: Vec<i64>,
+    pub generation: u64,
 }
 
 /// A spot-checked question.
@@ -38,6 +39,8 @@ pub struct Checked {
     /// The true k-th and 10th distances.
     pub kth: f32,
     pub tenth: f32,
+    /// Index mutation generation when this ground truth was computed.
+    pub generation: u64,
 }
 
 /// Sums for one kind of search (a target or a list size).
@@ -61,6 +64,8 @@ pub struct Estimate {
     /// Half-width of a 95% interval: the real accuracy of these searches is in `accuracy ± margin` about 19 times
     /// in 20. None below two questions.
     pub margin: Option<f64>,
+    /// 10th-percentile per-query accuracy over the checked window (tail recall); None below 10 questions.
+    pub p10: Option<f64>,
 }
 
 /// The spot checks' state; it sits next to the usage counters, under the same lock.
@@ -76,6 +81,12 @@ pub struct SpotChecks {
     /// Questions checked since the effort table was last learned.
     #[serde(default)]
     pub since_learn: u64,
+    /// Lagged average checks per query from prior calls, used for unbiased per-query Bernoulli sampling.
+    #[serde(default)]
+    pub avg_checks: f64,
+    /// Total queries observed by `offer`, for updating `avg_checks`.
+    #[serde(default)]
+    pub seen_queries: u64,
     #[serde(skip)]
     pub pending: Vec<Sample>,
     #[serde(skip)]
@@ -88,42 +99,78 @@ impl std::fmt::Debug for Sample {
     }
 }
 
-pub fn label(e: Effort) -> String {
-    match e {
+pub fn label(e: Effort, k: usize) -> String {
+    let base = match e {
         Effort::Target(t) => format!("target {t}"),
         Effort::List(l) => format!("list {l}"),
-    }
+    };
+    if k == 10 { base } else { format!("{base} (k={k})") }
+}
+
+/// Parse the target recall from an estimate label (`"target 0.95"` or `"target 0.95 (k=20)"`).
+pub fn parse_target_label(label: &str) -> Option<f64> {
+    label.strip_prefix("target ")?.split_whitespace().next()?.parse::<f64>().ok()
 }
 
 impl SpotChecks {
-    /// After a search call of `nq` questions that made `checks` checks: earn credit, and while there is enough for
-    /// a spot check (one check per item), keep one of the call's questions, each at most once.
+    /// Sample queries from a search call at a rate targeting `budget` of search checks, strictly independent of
+    /// each individual query's own check count (using lagged `avg_checks` from prior calls) so hard queries are
+    /// never oversampled on singleton or small-batch calls.
     #[allow(clippy::too_many_arguments)]
     pub fn offer(&mut self, budget: f64, checks: u64, items: usize, dim: usize, k: usize, effort: Effort,
-                 nq: usize, question: impl Fn(usize) -> Vec<f32>, found: &[i64]) {
+                 nq: usize, generation: u64, question: impl Fn(usize) -> Vec<f32>, found: &[i64]) {
+        if budget <= 0.0 || nq == 0 {
+            return;
+        }
         let cost = items.max(1) as f64;
-        let cap = (PENDING_BYTES / (dim * 4)).max(1);
-        self.credit += budget * checks as f64;
-        let mut taken: Vec<usize> = Vec::new();
-        while self.credit >= cost && taken.len() < nq {
-            if self.pending.len() >= cap {
-                self.dropped += 1;
-                self.credit = self.credit.min(cost); // nobody is running audit(): do not hoard credit
-                break;
+        let sample_bytes = dim.saturating_mul(4).saturating_add(k.saturating_mul(8)).max(1);
+        let cap = (PENDING_BYTES / sample_bytes).max(1);
+        // Use lagged average checks from prior calls so inclusion probability is independent of this query's checks.
+        // For an initial multi-query batch, the batch average is uniform across all queries in the batch.
+        let rate_checks = if self.seen_queries > 0 {
+            self.avg_checks
+        } else if nq > 1 {
+            checks as f64 / nq as f64
+        } else if budget >= cost {
+            1.0
+        } else {
+            0.0
+        };
+        let p = (budget * rate_checks / cost).clamp(0.0, 1.0);
+        let thresh = if p >= 1.0 { u64::MAX } else { (p * (u64::MAX as f64)) as u64 };
+        if self.pick == 0 {
+            self.pick = 0x9E37_79B9_7F4A_7C15;
+        }
+        let mut rng = crate::rng::Rng::new(self.pick);
+        if thresh > 0 {
+            for j in 0..nq {
+                let take = thresh == u64::MAX || rng.next_u64() <= thresh;
+                if !take {
+                    continue;
+                }
+                if self.pending.len() >= cap {
+                    self.dropped += 1;
+                    continue;
+                }
+                self.pending.push(Sample {
+                    q: question(j),
+                    k,
+                    effort,
+                    found: found[j * k..(j + 1) * k].to_vec(),
+                    generation,
+                });
             }
-            let mut j = (self.pick % nq as u64) as usize;
-            while taken.contains(&j) {
-                j = (j + 1) % nq;
-            }
-            taken.push(j);
-            self.pick = self.pick.wrapping_add(7919);
-            self.pending.push(Sample { q: question(j), k, effort, found: found[j * k..(j + 1) * k].to_vec() });
-            self.credit -= cost;
+        }
+        self.pick = rng.next_u64();
+        let total_q = self.seen_queries.saturating_add(nq as u64);
+        if total_q > 0 {
+            self.avg_checks = (self.avg_checks * self.seen_queries as f64 + checks as f64) / total_q as f64;
+            self.seen_queries = total_q;
         }
     }
 
     pub fn add(&mut self, c: Checked) {
-        let s = self.sums.entry(label(c.effort)).or_default();
+        let s = self.sums.entry(label(c.effort, c.k)).or_default();
         let a = c.correct as f64 / c.k.max(1) as f64;
         s.questions += 1;
         s.sum += a;
@@ -146,7 +193,7 @@ impl SpotChecks {
                 let seen: Vec<f64> = self
                     .window
                     .iter()
-                    .filter(|c| label(c.effort) == *l)
+                    .filter(|c| label(c.effort, c.k) == *l)
                     .map(|c| c.correct as f64 / c.k.max(1) as f64)
                     .collect();
                 estimate(l, s, &seen)
@@ -158,7 +205,7 @@ impl SpotChecks {
     /// the table's floor (every group already at the smallest list), which learning again cannot lower.
     pub fn target_missed(&self) -> bool {
         self.estimates().iter().any(|e| {
-            let target = e.label.strip_prefix("target ").and_then(|t| t.parse::<f64>().ok());
+            let target = parse_target_label(&e.label);
             matches!((target, e.margin), (Some(t), Some(m)) if t - e.accuracy > m)
         })
     }
@@ -169,6 +216,8 @@ impl SpotChecks {
         self.sums.clear();
         self.checks = 0;
         self.dropped = 0;
+        self.avg_checks = 0.0;
+        self.seen_queries = 0;
         self.pending.clear();
     }
 }
@@ -190,10 +239,21 @@ pub fn estimate(label: &str, s: &Sums, seen: &[f64]) -> Estimate {
         };
         let p = (s.correct as f64 + 1.0) / (s.answers as f64 + 2.0);
         let per_answer = p * (1.0 - p) / (s.answers as f64 / m);
-        let t = 1.96 + 2.5 / (m - 1.0); // Student's t at 97.5%, closely enough for m >= 2
+        let t = match s.questions {
+            2 => 12.706,
+            3 => 4.303,
+            4 => 3.182,
+            5 => 2.776,
+            _ => 1.96 + 2.5 / (m - 1.0),
+        };
         t * (spread.max(per_answer) / m).sqrt()
     });
-    Estimate { label: label.to_string(), questions: s.questions, accuracy: mean, margin }
+    let p10 = (seen.len() >= 10).then(|| {
+        let mut v = seen.to_vec();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[(v.len() - 1) / 10]
+    });
+    Estimate { label: label.to_string(), questions: s.questions, accuracy: mean, margin, p10 }
 }
 
 #[cfg(test)]
@@ -201,21 +261,21 @@ mod tests {
     use super::*;
 
     fn checked(correct: u32) -> Checked {
-        Checked { q: vec![0.0], effort: Effort::Target(0.95), k: 10, correct, kth: 1.0, tenth: 1.0 }
+        Checked { q: vec![0.0], effort: Effort::Target(0.95), k: 10, correct, kth: 1.0, tenth: 1.0, generation: 0 }
     }
 
     #[test]
     fn credit_keeps_about_budget_times_checks() {
         let mut s = SpotChecks::default();
         let found = vec![0i64; 10 * 100];
-        // 1,000 calls of 100 questions, 500 checks each; 10,000 items; budget 2% -> 1,000,000 credit -> 100 kept
+        // 1,000 calls of 100 questions, 500 checks each; 10,000 items; budget 2% -> expected ~100 kept
         for _ in 0..1000 {
-            s.offer(0.02, 100 * 500, 10_000, 4, 10, Effort::Target(0.95), 100, |_| vec![0.0; 4], &found);
+            s.offer(0.02, 100 * 500, 10_000, 4, 10, Effort::Target(0.95), 100, 0, |_| vec![0.0; 4], &found);
         }
-        assert_eq!(s.pending.len(), 100);
+        assert!((70..=130).contains(&s.pending.len()), "expected ~100 samples, got {}", s.pending.len());
         // a huge budget keeps every question of a call, each once
         let mut all = SpotChecks::default();
-        all.offer(1e9, 1, 10, 4, 10, Effort::List(50), 100, |j| vec![j as f32; 4], &found);
+        all.offer(1e9, 1, 10, 4, 10, Effort::List(50), 100, 0, |j| vec![j as f32; 4], &found);
         let mut seen: Vec<usize> = all.pending.iter().map(|p| p.q[0] as usize).collect();
         seen.sort();
         assert_eq!(seen, (0..100).collect::<Vec<_>>());

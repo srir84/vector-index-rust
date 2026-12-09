@@ -1,10 +1,10 @@
-//! The 1-byte copies (Fix 6): every number stored as one byte, `round((x - low) / step)`.
+//! Scalar-quantized vector codes (SQ8 / SQ4): each coordinate stored as `round((x - low) / step)`.
 //!
 //! `low` and `step` are set per number position from the items at build time; items added later
 //! reuse them (values outside the range are clipped). A search walks on these copies and
 //! re-checks its best candidates with the full numbers.
 
-use crate::metric::{dot, Metric};
+use crate::metric::Metric;
 
 /// Per-position scale of the copies, plus the copies themselves (one row of `dim` bytes per slot).
 #[derive(Clone, Debug)]
@@ -15,27 +15,28 @@ pub struct Codes {
     pub step: Vec<f32>,
     /// `dim` bytes per slot, slot-major.
     pub data: Vec<u8>,
-    /// Straight-line formula only: squared length of each decoded copy.
-    pub norm2: Vec<f32>,
-    /// How the question is held when scored against the copies: 32 (floats, as in part 1), or 16 or 8 (whole
-    /// numbers, part 2's step 21: DESIGN.md section 19).
+    /// L2 only: centered squared length `||code * step||^2` of each decoded copy, kept in f64 to avoid cancellation.
+    pub norm2: Vec<f64>,
+    /// Query quantization width when scoring against codes: 32 (f32), 16 (i16), or 8 (i8).
     pub qbits: u8,
     /// Bits per number: 8 (one byte each), or 4 (two per byte: in each block of 32 numbers, byte j holds number j
     /// in its low half and number j + 16 in its high half, so two vector steps unpack them in order).
     pub bits: u8,
 }
 
-/// A question prepared for distances to copies: `a = q * step`, `c = sum(q * low)`, `qn2 = |q|^2`. With whole-number
-/// questions, `a` is held as `a16` or `a8` with `a ~ scale * a16`; `a8_sum` is the sum of `a8`.
+/// A query prepared for distances to copies: `a = q * step`, `c = sum(q * low)`, `qn2 = |q|^2`. With whole-number
+/// queries, `a` is held as `a16` or `a8` with `a ~ scale * a16`; `a8_sum` is the sum of `a8`.
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
     pub a: Vec<f32>,
-    pub c: f32,
-    pub qn2: f32,
+    pub c: f64,
+    pub qn2: f64,
     pub a16: Vec<i16>,
     pub a8: Vec<i8>,
-    pub scale: f32,
-    pub a8_sum: i32,
+    pub scale: f64,
+    pub a8_sum: i64,
+    /// Set when integer query quantization would underflow/overflow `lim < 1`, falling back to `a` (f32).
+    pub fallback_f32: bool,
 }
 
 const LEVELS: f32 = 255.0;
@@ -62,7 +63,14 @@ impl Codes {
         let step = lo
             .iter()
             .zip(&hi)
-            .map(|(l, h)| if h > l { (h - l) / levels } else { 1.0 })
+            .map(|(&l, &h)| {
+                if h > l {
+                    let s = ((h as f64 - l as f64) / levels as f64) as f32;
+                    if s > 0.0 && s.is_finite() { s } else { 1.0 }
+                } else {
+                    1.0
+                }
+            })
             .collect();
         let low = lo.iter().map(|l| if l.is_finite() { *l } else { 0.0 }).collect();
         Codes {
@@ -72,7 +80,7 @@ impl Codes {
             step,
             data: vec![0; capacity * Self::row_bytes_for(dim, bits)],
             norm2: if metric == Metric::L2 { vec![0.0; capacity] } else { Vec::new() },
-            qbits: 32,
+            qbits: if bits == 4 { 16 } else { 32 },
             bits,
         }
     }
@@ -121,7 +129,9 @@ impl Codes {
         let row = &mut self.data[slot * rb..(slot + 1) * rb];
         row.fill(0);
         for j in 0..d {
-            let v = ((x[j] - self.low[j]) / self.step[j]).round_ties_even().clamp(0.0, levels) as u8;
+            let v = (((x[j] as f64 - self.low[j] as f64) / self.step[j] as f64)
+                .round_ties_even()
+                .clamp(0.0, levels as f64)) as u8;
             if bits == 8 {
                 row[j] = v;
             } else {
@@ -130,19 +140,28 @@ impl Codes {
             }
         }
         if self.metric == Metric::L2 {
-            let mut s = 0f32;
-            for j in 0..d {
-                let y = self.low[j] + self.value(slot, j) as f32 * self.step[j];
-                s += y * y;
-            }
-            self.norm2[slot] = s;
+            self.recompute_norm2(slot);
         }
+    }
+
+    /// Recompute the centered squared norm `||code * step||^2` of `slot` for L2 distance.
+    /// Centering at `low` and storing in `f64` avoids catastrophic cancellation on shifted coordinates.
+    pub fn recompute_norm2(&mut self, slot: usize) {
+        if self.metric != Metric::L2 {
+            return;
+        }
+        let mut s = 0f64;
+        for j in 0..self.dim {
+            let y = self.value(slot, j) as f64 * self.step[j] as f64;
+            s += y * y;
+        }
+        self.norm2[slot] = s;
     }
 
     /// The numbers a copy stands for.
     pub fn decode(&self, slot: usize) -> Vec<f32> {
         let d = self.dim;
-        (0..d).map(|j| self.low[j] + self.value(slot, j) as f32 * self.step[j]).collect()
+        (0..d).map(|j| (self.low[j] as f64 + self.value(slot, j) as f64 * self.step[j] as f64) as f32).collect()
     }
 
     #[inline]
@@ -151,58 +170,89 @@ impl Codes {
         &self.data[slot * rb..(slot + 1) * rb]
     }
 
-    /// Prepare a question once; then `distance` is one pass over the copy's bytes.
+    /// Prepare a query once; then `distance` is one pass over the copy's bytes.
+    /// For L2, both `q` and decoded copies are centered at `low` and norms/offsets are kept in `f64`
+    /// so origin shifts and tiny/large scales cannot suffer f32 cancellation or scale underflow.
     pub fn prepare(&self, q: &[f32], out: &mut Prepared) {
         out.a.clear();
-        out.a.extend(q.iter().zip(&self.step).map(|(x, s)| x * s));
-        out.c = dot(q, &self.low);
-        out.qn2 = if self.metric == Metric::L2 { dot(q, q) } else { 0.0 };
+        out.fallback_f32 = false;
+        let mut a64 = Vec::with_capacity(self.dim);
+        if self.metric == Metric::L2 {
+            let mut qn2 = 0f64;
+            for j in 0..self.dim {
+                let dq = q[j] as f64 - self.low[j] as f64;
+                qn2 += dq * dq;
+                let w = dq * self.step[j] as f64;
+                a64.push(w);
+                out.a.push(w as f32);
+            }
+            out.c = 0.0;
+            out.qn2 = qn2;
+        } else {
+            let mut c = 0f64;
+            for j in 0..self.dim {
+                let qj = q[j] as f64;
+                c += qj * self.low[j] as f64;
+                let w = qj * self.step[j] as f64;
+                a64.push(w);
+                out.a.push(w as f32);
+            }
+            out.c = c;
+            out.qn2 = 0.0;
+        }
         if self.qbits == 32 {
             return;
         }
-        // whole numbers: the largest |a| maps to the largest allowed value; 16-bit sums of up to dim products of
-        // 255 must stay inside a 32-bit sum
+        // Integer query quantization: keep worst-case `dim`-element dot sum strictly inside `i32`.
         let lim = if self.qbits == 16 {
-            (i32::MAX as f64 / (self.levels() as f64 * self.dim as f64)).floor().min(32767.0)
+            (i32::MAX as f64 / (self.levels() as f64 * self.dim.max(1) as f64)).floor().min(32767.0)
         } else {
-            127.0
+            (i32::MAX as f64 / (128.0 * self.dim.max(1) as f64)).floor().min(127.0)
         };
-        let top = out.a.iter().fold(0f32, |m, v| m.max(v.abs()));
-        out.scale = if top > 0.0 { top / lim as f32 } else { 1.0 };
-        let inv = 1.0 / out.scale;
+        if lim < 1.0 {
+            out.fallback_f32 = true;
+            return;
+        }
+        let top = a64.iter().fold(0f64, |m, &v| m.max(v.abs()));
+        out.scale = if top > 0.0 && top.is_finite() { top / lim } else { 1.0 };
+        let inv = if top > 0.0 && top.is_finite() { lim / top } else { 0.0 };
         if self.qbits == 16 {
             out.a16.clear();
-            out.a16.extend(out.a.iter().map(|v| (v * inv).round() as i16));
+            out.a16.extend(a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i16));
             if self.bits == 4 {
-                out.a16.resize(self.row_bytes() * 2, 0); // the padded numbers of the last block count nothing
+                out.a16.resize(self.row_bytes() * 2, 0); // padded tail of the last 32-element block
             }
         } else {
             out.a8.clear();
-            out.a8.extend(out.a.iter().map(|v| (v * inv).round() as i8));
-            out.a8_sum = out.a8.iter().map(|&v| v as i32).sum();
+            out.a8.extend(a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i8));
+            out.a8_sum = out.a8.iter().map(|&v| v as i64).sum();
         }
     }
 
-    /// The question's sum against the copy's bytes, `sum(a * byte)`, in the question's own number type.
+    /// The query's sum against the copy's bytes, `sum(a * byte)`, in `f64` to avoid scale underflow or cancellation.
     #[inline]
-    fn sums<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f32; N] {
+    fn sums<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f64; N] {
+        if p.fallback_f32 {
+            return dot_u8_n(&p.a, rows).map(|v| v as f64);
+        }
         match self.qbits {
-            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale * v as f32),
-            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale * v as f32),
-            8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale * (v + 128 * p.a8_sum) as f32),
-            _ => dot_u8_n(&p.a, rows),
+            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale * v as f64),
+            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale * v as f64),
+            8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale * (v as i64 + 128i64 * p.a8_sum) as f64),
+            _ => dot_u8_n(&p.a, rows).map(|v| v as f64),
         }
     }
 
-    /// Distance from a prepared question to the copy in `slot`.
+    /// Distance from a prepared query to the copy in `slot`.
     #[inline]
     pub fn distance(&self, p: &Prepared, slot: usize) -> f32 {
         let s = p.c + self.sums(p, [self.row(slot)])[0];
-        match self.metric {
+        let d = match self.metric {
             Metric::Cos => 1.0 - s,
             Metric::Ip => -s,
-            Metric::L2 => p.qn2 + self.norm2[slot] - 2.0 * s,
-        }
+            Metric::L2 => (p.qn2 + self.norm2[slot] - 2.0 * s).max(0.0),
+        };
+        d as f32
     }
 
     /// `distance(p, slot)` for several copies at once, each to the last bit as `distance` gives it.
@@ -212,11 +262,12 @@ impl Codes {
         let mut out = [0f32; N];
         for r in 0..N {
             let s = p.c + dots[r];
-            out[r] = match self.metric {
+            let d = match self.metric {
                 Metric::Cos => 1.0 - s,
                 Metric::Ip => -s,
-                Metric::L2 => p.qn2 + self.norm2[slots[r]] - 2.0 * s,
+                Metric::L2 => (p.qn2 + self.norm2[slots[r]] - 2.0 * s).max(0.0),
             };
+            out[r] = d as f32;
         }
         out
     }
@@ -234,8 +285,8 @@ pub fn dot_u8(a: &[f32], c: &[u8]) -> f32 {
     dot_u8_n(a, [c])[0]
 }
 
-/// `dot_u8(a, c)` for several copies side by side. Each copy keeps 16 running sums: byte i (as a number) times
-/// a[i] goes into sum i mod 16 by a fused multiply-add; the sums are then added one after another from 0 (sum 0,
+/// `dot_u8(a, c)` for several copies side by side. Each copy keeps 16 running sums: byte `i` (as a float) times
+/// `a[i]` goes into sum `i mod 16` by a fused multiply-add; the sums are then added one after another from 0 (sum 0,
 /// then 1, ..., 15); the bytes past the last full block of 16 are multiply-added onto the result one by one.
 /// Every copy's number is the same to the last bit as scoring it alone.
 #[inline]
@@ -243,6 +294,11 @@ pub fn dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N]) -> [f32; N] {
     let n = a.len();
     assert!(cs.iter().all(|c| c.len() == n), "copies must have the question's length");
     let blocks = n / LANES;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA were checked above; every copy has `n` bytes.
+        return unsafe { avx2_fma_dot_u8_n(a, cs, blocks) };
+    }
     let mut out = [0f32; N];
     #[cfg(target_arch = "aarch64")]
     // SAFETY: every copy has n bytes (checked above) and loads stay below blocks * 16 <= n.
@@ -291,6 +347,44 @@ pub fn dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N]) -> [f32; N] {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_fma_dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N], blocks: usize) -> [f32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut out = [0f32; N];
+    let mut acc = [[_mm256_setzero_ps(); 2]; N];
+    let ap = a.as_ptr();
+    for b in 0..blocks {
+        let o = b * LANES;
+        let x0 = _mm256_loadu_ps(ap.add(o));
+        let x1 = _mm256_loadu_ps(ap.add(o + 8));
+        for r in 0..N {
+            let cp = cs[r].as_ptr().add(o);
+            let lo8 = _mm_loadl_epi64(cp as *const __m128i);
+            let hi8 = _mm_loadl_epi64(cp.add(8) as *const __m128i);
+            let f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo8));
+            let f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi8));
+            acc[r][0] = _mm256_fmadd_ps(f0, x0, acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(f1, x1, acc[r][1]);
+        }
+    }
+    for r in 0..N {
+        let mut lanes = [0f32; LANES];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), acc[r][0]);
+        _mm256_storeu_ps(lanes.as_mut_ptr().add(8), acc[r][1]);
+        let mut s = 0f32;
+        for v in lanes {
+            s += v;
+        }
+        for i in blocks * LANES..n {
+            s = (*cs[r].as_ptr().add(i) as f32).mul_add(*ap.add(i), s);
+        }
+        out[r] = s;
+    }
+    out
+}
+
 /// `sum(a[i] * c[i])` for a 16-bit question, for several copies side by side. Whole numbers, so the sum is exact
 /// and the same in any order; `prepare` keeps it inside 32 bits.
 #[inline]
@@ -298,6 +392,11 @@ pub fn dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     let n = a.len();
     assert!(cs.iter().all(|c| c.len() == n), "copies must have the question's length");
     let blocks = n / LANES;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was checked above; every copy has `n` bytes.
+        return unsafe { avx2_dot_u8_i16_n(a, cs, blocks) };
+    }
     let mut out = [0i32; N];
     #[cfg(target_arch = "aarch64")]
     // SAFETY: every copy has n bytes (checked above) and loads stay below blocks * 16 <= n.
@@ -334,12 +433,47 @@ pub fn dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N], blocks: usize) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut out = [0i32; N];
+    let mut acc = [_mm256_setzero_si256(); N];
+    let ap = a.as_ptr();
+    for b in 0..blocks {
+        let o = b * LANES;
+        let q16 = _mm256_loadu_si256(ap.add(o) as *const __m256i);
+        for r in 0..N {
+            let y = _mm_loadu_si128(cs[r].as_ptr().add(o) as *const __m128i);
+            let c16 = _mm256_cvtepu8_epi16(y);
+            acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(q16, c16));
+        }
+    }
+    for r in 0..N {
+        let mut s = hsum_i32_avx2(acc[r]);
+        for i in blocks * LANES..n {
+            s += *ap.add(i) as i32 * *cs[r].as_ptr().add(i) as i32;
+        }
+        out[r] = s;
+    }
+    out
+}
+
 /// `sum(a[i] * value i)` for a 16-bit question against 4-bit copies (see `Codes::bits` for the packing; `a` is
 /// padded to whole blocks of 32), for several copies side by side. Exact whole numbers.
 #[inline]
 pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
+    if N == 0 {
+        return [0i32; N];
+    }
     let nb = cs[0].len();
     assert!(nb.is_multiple_of(16) && a.len() == nb * 2 && cs.iter().all(|c| c.len() == nb), "4-bit rows come in blocks of 16 bytes");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+        return unsafe { avx2_dot_u4_i16_n(a, cs, nb) };
+    }
     let mut out = [0i32; N];
     #[cfg(target_arch = "aarch64")]
     // SAFETY: each row has nb bytes and the question 2 * nb numbers (checked above); loads stay inside both.
@@ -379,47 +513,132 @@ pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     out
 }
 
-/// `sum(a[i] * (c[i] - 128))` for an 8-bit question, for several copies side by side: the chip's signed dot
-/// instruction multiplies and adds 16 pairs at once, so each byte is shifted by 128 first (the caller adds
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N], nb: usize) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let low4 = _mm_set1_epi8(0x0F);
+    let mut acc = [_mm256_setzero_si256(); N];
+    let ap = a.as_ptr();
+    for b in 0..nb / 16 {
+        let (o, ob) = (b * 32, b * 16);
+        let q_lo = _mm256_loadu_si256(ap.add(o) as *const __m256i);
+        let q_hi = _mm256_loadu_si256(ap.add(o + 16) as *const __m256i);
+        for r in 0..N {
+            let y = _mm_loadu_si128(cs[r].as_ptr().add(ob) as *const __m128i);
+            let lo_u8 = _mm_and_si128(y, low4);
+            let hi_u8 = _mm_and_si128(_mm_srli_epi16::<4>(y), low4);
+            let lo16 = _mm256_cvtepu8_epi16(lo_u8);
+            let hi16 = _mm256_cvtepu8_epi16(hi_u8);
+            acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(q_lo, lo16));
+            acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(q_hi, hi16));
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        out[r] = hsum_i32_avx2(acc[r]);
+    }
+    out
+}
+
+/// `sum(a[i] * (c[i] - 128))` for an 8-bit question, for several copies side by side: uses runtime-dispatched
+/// ARM `SDOT` on aarch64 or AVX2 on x86_64 so each byte is shifted by 128 first (the caller adds
 /// `128 * sum(a)` back). Exact whole numbers.
 #[inline]
 pub fn dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N]) -> [i32; N] {
     let n = a.len();
     assert!(cs.iter().all(|c| c.len() == n), "copies must have the question's length");
     let blocks = n / LANES;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: ARM dotprod was checked at runtime above; every copy has `n` bytes.
+        return unsafe { aarch64_dotprod_dot_u8_i8_n(a, cs, blocks) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was checked at runtime above; every copy has `n` bytes.
+        return unsafe { avx2_dot_u8_i8_n(a, cs, blocks) };
+    }
     let mut out = [0i32; N];
-    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    // SAFETY: every copy has n bytes (checked above) and loads stay below blocks * 16 <= n; SDOT only reads and
-    // writes the registers named.
-    unsafe {
-        use std::arch::aarch64::*;
-        let flip = vdupq_n_u8(0x80);
-        let mut acc = [[vdupq_n_s32(0); 2]; N];
-        let ap = a.as_ptr();
-        for b in 0..blocks {
-            let o = b * LANES;
-            let q = vld1q_s8(ap.add(o));
-            for r in 0..N {
-                let y = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(cs[r].as_ptr().add(o)), flip));
-                let k = b & 1; // two sums per copy, so one dot does not wait for the last
-                std::arch::asm!("sdot {acc:v}.4s, {y:v}.16b, {q:v}.16b", acc = inout(vreg) acc[r][k], y = in(vreg) y,
-                                q = in(vreg) q, options(pure, nomem, nostack, preserves_flags));
-            }
-        }
-        for r in 0..N {
-            out[r] = vaddvq_s32(vaddq_s32(acc[r][0], acc[r][1]));
-        }
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
     for r in 0..N {
-        out[r] = (0..blocks * LANES).map(|i| a[i] as i32 * (cs[r][i] as i32 - 128)).sum();
-    }
-    for r in 0..N {
-        for i in blocks * LANES..n {
-            out[r] += a[i] as i32 * (cs[r][i] as i32 - 128);
-        }
+        out[r] = (0..n).map(|i| a[i] as i32 * (cs[r][i] as i32 - 128)).sum();
     }
     out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn aarch64_dotprod_dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N], blocks: usize) -> [i32; N] {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let flip = vdupq_n_u8(0x80);
+    let mut acc = [[vdupq_n_s32(0); 2]; N];
+    let ap = a.as_ptr();
+    for b in 0..blocks {
+        let o = b * LANES;
+        let q = vld1q_s8(ap.add(o));
+        for r in 0..N {
+            let y = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(cs[r].as_ptr().add(o)), flip));
+            let k = b & 1; // two sums per copy, so one dot does not wait for the last
+            std::arch::asm!(
+                "sdot {acc:v}.4s, {y:v}.16b, {q:v}.16b",
+                acc = inout(vreg) acc[r][k],
+                y = in(vreg) y,
+                q = in(vreg) q,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        let mut s = vaddvq_s32(vaddq_s32(acc[r][0], acc[r][1]));
+        for i in blocks * LANES..n {
+            s += *ap.add(i) as i32 * (*cs[r].as_ptr().add(i) as i32 - 128);
+        }
+        out[r] = s;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N], blocks: usize) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let flip = _mm_set1_epi8(-128i8);
+    let mut acc = [_mm256_setzero_si256(); N];
+    let ap = a.as_ptr();
+    for b in 0..blocks {
+        let o = b * LANES;
+        let q16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(o) as *const __m128i));
+        for r in 0..N {
+            let y = _mm_loadu_si128(cs[r].as_ptr().add(o) as *const __m128i);
+            let c16 = _mm256_cvtepi8_epi16(_mm_xor_si128(y, flip));
+            acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(q16, c16));
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        let mut s = hsum_i32_avx2(acc[r]);
+        for i in blocks * LANES..n {
+            s += *ap.add(i) as i32 * (*cs[r].as_ptr().add(i) as i32 - 128);
+        }
+        out[r] = s;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_i32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let s4 = _mm_add_epi32(lo, hi);
+    let s2 = _mm_add_epi32(s4, _mm_srli_si128::<8>(s4));
+    let s1 = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
+    _mm_cvtsi128_si32(s1)
 }
 
 /// The same sums one number at a time: the fallback on other chips, and the tests' bit-for-bit reference.
@@ -441,6 +660,7 @@ pub(crate) fn portable_u8_blocks(a: &[f32], c: &[u8], blocks: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metric::dot;
 
     #[test]
     fn four_bit_copies_pack_unpack_and_sum_exactly() {
@@ -468,7 +688,7 @@ mod tests {
                         Metric::Ip => -dot(&q, &back),
                         Metric::L2 => crate::metric::l2sq(&q, &back),
                     };
-                    let bound = d as f32 * 0.5 * p.scale * 15.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-4;
+                    let bound = d as f32 * 0.5 * (p.scale as f32) * 15.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-4;
                     assert!((c.distance(&p, i) - exact).abs() <= bound, "d {d} {metric:?}");
                 }
                 let four = c.distance_n(&p, [0, 2, 4, 8]);
@@ -504,7 +724,7 @@ mod tests {
                         let got = if qbits == 16 { dot_u8_i16_n(&p.a16, [row])[0] } else { dot_u8_i8_n(&p.a8, [row])[0] };
                         assert_eq!(got as i64, plain, "d {d} qbits {qbits}");
                         // close to the float distance: each of the d terms is off by at most half a step of 255
-                        let bound = d as f32 * 0.5 * p.scale * 255.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-5;
+                        let bound = d as f32 * 0.5 * (p.scale as f32) * 255.0 * if metric == Metric::L2 { 2.0 } else { 1.0 } + 1e-5;
                         let (di, df) = (c.distance(&p, i), exact.distance(&pf, i));
                         assert!((di - df).abs() <= bound, "d {d} qbits {qbits} {metric:?}: {di} vs {df}");
                     }

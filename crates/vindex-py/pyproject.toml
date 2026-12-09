@@ -1,13 +1,38 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
+requires = ["maturin>=1.14,<2"]
 build-backend = "maturin"
 
 [project]
 name = "vindex"
 version = "0.1.0"
-description = "Python package for the vindex vector search index"
+description = "Self-tuning embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
+readme = "../../README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
-dependencies = ["numpy"]
+dependencies = ["numpy>=1.24"]
+keywords = ["vector-search", "ann", "embeddings", "similarity-search", "mips", "rust"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/srir84/vector-index-rust"
+Repository = "https://github.com/srir84/vector-index-rust"
+Issues = "https://github.com/srir84/vector-index-rust/issues"
 
 [tool.maturin]
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]
+python-source = "python"
+module-name = "vindex._vindex"
+include = [{ path = "../../LICENSE", format = ["sdist", "wheel"] }]
+exclude = ["**/__pycache__/**", "**/*.pyc"]

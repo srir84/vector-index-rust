@@ -1,6 +1,8 @@
 # Design
 
-**In one line:** exactly the prototype's kept design (`../vector-index-experiments/bench/ours/`), written so it can be built and checked piece by piece. Every setting below is the prototype's final value.
+> **Note:** This document is the deep-dive algorithmic design note written incrementally during the original 5-part build. Some current library defaults (`qlinks_refresh_every=0`, `repair="occlude"`, `n_replace=8`, Day-0 `build(X)` + `adapt_queries(Q)`, and x86_64 AVX2+FMA SIMD) evolved afterwards; see [GUIDE.md](GUIDE.md) and [ARCHITECTURE.md](../ARCHITECTURE.md) for current defaults and APIs.
+
+**In one line:** the algorithmic design behind `vindex`, written so each component can be understood and checked piece by piece.
 
 ## 1. Settings (defaults)
 - **Links:** R = 32 links per item, 41 slots (1.3 × R) so a list can grow before it is pruned back to R.

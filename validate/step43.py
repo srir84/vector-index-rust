@@ -40,9 +40,9 @@ def main():
     rep = Report("step43")
     changed = frozen_changes(frozen=FROZEN5)
     rep.check("the code is as frozen in step 42", not changed, "unchanged" if not changed else "; ".join(changed[:5]))
-    report = (ROOT / "REPORT.md").read_text()
+    report = (ROOT / "docs" / "research" / "REPORT.md").read_text()
     p5 = report[report.index("# Part 5"):report.index("# Part 4")]
-    write_up = (ROOT / "WRITE-UP.md").read_text()
+    write_up = (ROOT / "docs" / "research" / "WRITE-UP.md").read_text()
     now, p4 = part5_full(), ours_full()
     where = lambda n: FULL7 if n == NEW else FULL
     rv = {n: {t: r for t in TOOL if (r := rival(t, n, where(n)))} for n in EVERY}

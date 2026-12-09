@@ -5,13 +5,14 @@ Runs in the EXPERIMENTS environment, because it uses the prototype itself:
 Writes validate/fixtures/glove_v0_map.npz (about 20 MB).
 With arguments `llama mobius` it exports Llama's map built on flipped copies instead (llama_mobius_map.npz).
 """
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-EXP = HERE.parent.parent / "vector-index-experiments"
+EXP = Path(os.environ.get("VINDEX_EXPERIMENTS", HERE.parent.parent / "vector-index-experiments"))
 sys.path.insert(0, str(EXP))
 from bench.data import prepared  # noqa: E402
 from bench.ours.index import OurIndex, Settings  # noqa: E402

@@ -53,7 +53,7 @@ def fingerprints():
     import hashlib
     import vindex
     sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    rel = lambda ps, base: {str(p.relative_to(base)): sha(p) for p in sorted(set(ps))}
+    rel = lambda ps, base: {str(p.relative_to(base)): sha(p) for p in sorted(set(ps)) if p.exists()}
     code = [*ROOT.glob("crates/**/*.rs"), *ROOT.glob("crates/*/Cargo.toml"), *ROOT.glob("crates/*/pyproject.toml"),
             ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "rust-toolchain.toml", *ROOT.glob("tools/build_py*.sh"),
             ROOT / "tools" / "pgo_workload.py"]

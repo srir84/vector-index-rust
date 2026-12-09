@@ -32,6 +32,22 @@ pub struct PruneScratch {
     kept: Vec<u32>,
 }
 
+/// Signed Vamana occlusion predicate shared by `prune` and delete neighbor repair.
+/// Returns true if an already-kept neighbor `y` at distance `dyx` to candidate `x` (which is at distance `dx`
+/// from the anchor) occludes `x` at slack `alpha`.
+#[inline]
+pub(crate) fn occludes(metric: Metric, alpha: f32, dx: f32, dyx: f32) -> bool {
+    if metric == Metric::Ip {
+        if dx < 0.0 {
+            dyx < alpha * dx
+        } else {
+            dyx < dx
+        }
+    } else {
+        alpha * dyx < dx
+    }
+}
+
 /// Pick at most `r` links for an item from `pool` (distances `pool_d` from it, in build space).
 ///
 /// `forced` go in first (they do not occlude others). Then candidates are taken closest first, in rounds
@@ -94,8 +110,11 @@ pub fn prune(
                 let j = sc.order[jpos] as usize;
                 let djk = space.dist(pool[j], pool[i]);
                 if occluding {
-                    if djk < cur * dv {
-                        f = cur + 0.01;
+                    if dv < 0.0 {
+                        // Both negative (positive dot product): djk < cur * dv <=> djk / dv > cur.
+                        f = f.max(djk / dv);
+                    } else if djk < dv {
+                        f = f32::INFINITY;
                     }
                 } else if djk <= 0.0 {
                     f = f32::INFINITY;
@@ -143,5 +162,17 @@ mod tests {
         prune(&sp, &pool, &d, 2, 1.2, &[2], &mut out, &mut sc);
         assert_eq!(out[0], 2);
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn ip_same_space_prune_respects_alpha_across_rounds() {
+        // v = [1, 0], a = [2, 0] (d=-2), b = [1, 0] (d=-1, d(a,b)=-2 -> ratio 2.0 > alpha 1.2)
+        let data = vec![1.0, 0.0, 2.0, 0.0, 1.0, 0.0];
+        let sp = BuildSpace { data: &data, dim: 2, metric: Metric::Ip };
+        let pool = [1u32, 2];
+        let d: Vec<f32> = pool.iter().map(|&p| sp.dist(0, p)).collect();
+        let (mut out, mut sc) = (vec![], PruneScratch::default());
+        prune(&sp, &pool, &d, 2, 1.2, &[], &mut out, &mut sc);
+        assert_eq!(out, vec![1], "occluded IP candidate leaked into round 2: {out:?}");
     }
 }

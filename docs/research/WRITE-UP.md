@@ -4,7 +4,7 @@
 
 **How a search works.**
 
-![Flowchart](diagrams/WRITE-UP-d1-8a3011f6.png)
+![Flowchart](../../diagrams/WRITE-UP-d1-8a3011f6.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 
@@ -33,7 +33,7 @@ flowchart LR
 
 **What we found.**
 
-![Our speed against the fastest rival's on each dataset](diagrams/benchmark.png)
+![Our speed against the fastest rival's on each dataset](../../diagrams/benchmark.png)
 
 - **Fastest on 9 of 13 datasets:** 1.12× to 2.08× the speed of the fastest rival. Level on GIST1M (1.01×, LoRANN) and Yandex (0.93×, Glass): within 10% counts as level.
 - **Faiss and LoRANN, added after the freeze, cut our lead** on LAION and ImageNet (Faiss's bucket search) and on GIST1M (LoRANN): GIST1M went from 1.35× to 1.01×.

@@ -1,4 +1,5 @@
-# Build, lint and test on macOS (Apple silicon: the NEON code) and Linux x86 (the plain-code fallback).
+# Build, lint, doc-check, and test on macOS (Apple Silicon: NEON + runtime dotprod)
+# and Linux x86_64 (runtime AVX2 + FMA).
 name: CI
 
 on:
@@ -15,17 +16,28 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Rust nightly (rust-toolchain.toml says why)
-        run: rustup toolchain install nightly-2026-07-14 --profile minimal --component clippy
-      - name: Clippy
-        run: cargo clippy --release --all-targets -- -D warnings
-      - name: Rust tests
-        run: cargo test --release -p vindex
-      - uses: astral-sh/setup-uv@v6
-      - name: Build the Python package
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps -p vindex
+      - name: Clippy (default and all-features)
         run: |
-          uv venv --python 3.13 .venv
+          cargo clippy --release --all-targets -- -D warnings
+          cargo clippy --release --all-targets --all-features -- -D warnings
+      - name: Rust tests (default and all-features)
+        run: |
+          cargo test --release -p vindex
+          cargo test --release -p vindex --all-features
+      - name: Examples
+        run: cargo run --release -p vindex --example basic
+      - uses: astral-sh/setup-uv@v6
+      - name: Build Python package
+        run: |
+          uv venv --python 3.12 .venv
           uv pip install --python .venv numpy maturin pytest
           tools/build_py.sh
       - name: Python tests
-        run: .venv/bin/python -I -m pytest tests/ -q
+        run: .venv/bin/python -I -m pytest tests/ -v

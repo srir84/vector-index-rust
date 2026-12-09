@@ -59,7 +59,7 @@ Every step in `STEPS.md` passes its check, and `REPORT.md` gives speed, memory a
 
 **Why:** in part 1, each rival got its best settings per dataset, while ours used one setting everywhere. Tuning ours by hand for these five datasets would not carry over to new data. So the index tunes itself, from its own sample questions, the same way on every dataset.
 
-![Flowchart](diagrams/SPEC-d1-a91f2500.png)
+![Flowchart](../../diagrams/SPEC-d1-a91f2500.png)
 
 <details><summary>Diagram source (mermaid — flowchart)</summary>
 

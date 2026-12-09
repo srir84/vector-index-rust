@@ -1,6 +1,6 @@
 # Architecture
 
-**In one line:** one Rust library holds the whole index; a thin Python package wraps it; a set of Python checks runs each step against the experiments' data and numbers.
+**In one line:** one pure-Rust library (`crates/vindex`) implements the entire index behind a sealed public API; a thin mixed Python/Rust package (`crates/vindex-py`) wraps it with `cp310-abi3` bindings and PEP 561 `.pyi` type stubs.
 
 ![Flowchart](diagrams/ARCHITECTURE-d1-5b705811.png)
 
@@ -8,106 +8,129 @@
 
 ```mermaid
 flowchart LR
-  subgraph build["Build (once)"]
-    A["items + training questions"] --> B["build copies<br/>(flipped for best-score data)"]
-    B --> C["link map<br/>(growing batches)"]
-    C --> D{"questions look<br/>unlike items?"}
-    D -- yes --> E["question links, twice"]
+  subgraph build["Build (once) & optional adapt_queries"]
+    A["vectors (+ optional training queries)"] --> B["build space<br/>(Möbius x/|x|² for MIPS, dropped after build)"]
+    B --> C["Vamana graph<br/>(growing batches)"]
+    C --> D{"OOD queries?"}
+    D -- yes --> E["query-guided links + popular edges"]
     D -- no --> F
-    E --> F["learned effort table"]
-    F --> G["1-byte copies"]
+    E --> F["SQ8 / SQ4 codes"]
+    F --> G["learned effort table"]
   end
-  subgraph search["Search (every question)"]
-    Q["question"] --> W["walk on 1-byte copies<br/>list size from the table"]
-    W --> R["re-check best 50<br/>with full numbers"]
-    R --> T["top 10"]
+  subgraph search["Search (every query)"]
+    Q["query"] --> W["SIMD beam walk on codes<br/>(fixed L or learned effort)"]
+    W --> R["exact float32 rerank<br/>(top rerank candidates)"]
+    R --> T["top k"]
   end
-  G --> W
-  N[("full numbers<br/>memory or SSD")] --> R
+  F --> W
+  N[("float32 vectors<br/>RAM or mmap SSD")] --> R
 ```
 
 </details>
 
-## The parts
-```
+## Repository structure
+```text
 vector-index-rust/
-  crates/vindex/      the index: a plain Rust library, no Python inside
-  crates/vindex-py/   the Python package (built with maturin), a thin wrapper
-  validate/           Python checks, one per step, reading the experiments' data
-  SPEC.md  ARCHITECTURE.md  DESIGN.md  STEPS.md  REPORT.md  README.md
+  crates/vindex/            core Rust library (no Python dependency)
+    src/                    public API + pub(crate) internals
+    tests/adversarial.rs    black-box adversarial regression suite
+    examples/               basic.rs (Day-0 + adapt_queries), kernels.rs
+  crates/vindex-py/         PyO3 + maturin Python bindings (cp310-abi3)
+    src/lib.rs              native extension module `_vindex`
+    python/vindex/          public wrapper `__init__.py`, `__init__.pyi`, `py.typed`
+  tests/                    Python integration tests (pytest)
+  docs/                     GUIDE.md, HOW-IT-WORKS.md, BENCHMARK.md, DESIGN.md, research/
+  playground/ demo/ page/   interactive playground, 1.45M GooAQ demo, benchmark dashboard
+  validate/ tools/          historical validation checks, wheel smoke test, chart scripts
 ```
 
-## Inside the library
-| Module | Job |
+## Inside `crates/vindex`
+
+### Public modules
+| Module | Responsibility |
 |---|---|
-| `metric` | distances on full numbers (angle, best score, straight-line), written with the chip's 4-wide vector instructions; the same results, bit for bit, as adding one number at a time |
-| `codes` | the 1-byte copies: per-number low and step, encode, prepare a question, distance (vector instructions too) |
-| `store` | the full numbers (in memory or a file read on demand) and the build copies |
-| `graph` | link slots per item, degree, alive marks, ids; part 3's extra links for popular items |
-| `search` | the walk: sorted list, visited marks, check counts, the full-number re-check |
-| `score` | how the walk scores items: one at a time or four side by side, plus "start loading" hints |
-| `prefetch` | asking the chip to start loading memory early (hints only; results never change) |
-| `prune` | DiskANN's rule for picking a few spread-out links, with "keep these first" links |
-| `build` | start item, growing batches, out-links in parallel, back-links |
-| `qlinks` | the "do questions look unlike items?" test, question links, refresh; part 3's extra links for popular items, worked out from the same answers |
-| `effort` | the learned effort: learn the table, search with it |
-| `changes` | add, delete with repair right away, update in place, slot reuse |
-| `persist` | save and load a folder |
-| `usage` | part 2's usage stats: counters and histograms, merged once per search call |
-| `audit` | part 2's spot checks: which questions to keep, the accuracy estimates and their margins |
-| `tune` | part 2's trials: build a small index per choice, time it at the target, keep the clear winner (after the build, the index itself also times its copy size and, in part 3, its re-check count and extra links) |
-| `suggest` | part 2's suggestions: notes from the usage and spot checks, and a settings trial on real questions |
-| `layout` | renumbering items after the build so linked items sit near each other in memory |
-| `index` | the public `Index` and its `Settings` |
+| `index` | Public `Index`, `Settings`, `Effort`, `Tune`, `Switch`, `Repair`, `AdaptReport`, `Memory`, `Stats`, `SearchOut` |
+| `metric` | Exact `float32` `Cos`/`Ip`/`L2` distances (`dot_n`, `l2sq_n`) with ARM NEON and runtime-dispatched x86_64 AVX2+FMA kernels, bit-for-bit identical to `portable::dot`/`portable::l2sq` |
+| `codes` | SQ8 / SQ4 scalar quantization, query preparation (`i16`/`i8`/`f32`), and SIMD kernels (ARM NEON + runtime `dotprod` SDOT, x86_64 AVX2+FMA) |
+| `persist` | Directory save/load (`meta.bin` written last, streamed `numbers.f32`, snapshot validation, `Numbers::Ram` or `Numbers::Ssd`) |
+| `audit` | Lagged-rate Bernoulli online spot checks (`SpotChecks`), mean + `p10` tail recall and confidence margins (`Estimate`) |
+| `usage` | Query counters, check quantiles, hardness bin distribution, and `bin_drift` |
+| `suggest` | Cached `Index::diagnostics()` health hints and `Index::suggest()` trial-backed rebuild recommendations |
+| `tune` | Build-time self-tuning (`Tune::Auto` default when `train_queries` is supplied): sample trial benchmarking for degree/slack plus full-size code width, rerank, and popular-link trials |
+| `progress` | Thread-safe build progress snapshots (`phase`, `step`, `done`, `total`) |
 
-## How the data sits in memory
-- **Links:** one flat array of 32-bit slot numbers, 41 slots per item (32 links plus room to grow before pruning), and a 4-byte degree per item.
-- **Extra links (part 3):** only when sample answers bunch up on few items: an offset and a count per item, then the popular items' extra links in one flat array (on Llama, about 10 bytes per item in all).
-- **Alive marks and ids:** 1 byte and 8 bytes per item; a hash map from id to slot.
-- **1-byte copies:** one flat array, `dim` bytes per item, plus `low` and `step` per number.
-- **Full numbers:** either a flat in-memory array, or the file `numbers.f32` mapped from disk and read only for the 50 re-checks per search, for building, and for changes.
-- **Build copies:** for best-score data, the flipped numbers (x / |x|²), used only when linking (building and changes). They are not needed to search.
-- **Training questions:** kept only when question links are on, for the refresh every 3,000 changes.
-- **Learned effort table:** a few hundred numbers.
+### Internal modules (`pub(crate)`)
+| Module | Responsibility |
+|---|---|
+| `store` | Full `float32` vectors (`Store::Ram` or read-only `Store::Mapped` via `memmap2`) |
+| `graph` | Flat fixed-width adjacency array (`slots` per slot), alive bitmap, and optional extra edges for popular nodes |
+| `search` | Beam search (`walk`, `seed`), `SortedList`, generation-tagged `Visited`, and exact rerank (`finish_rerank`) |
+| `score` | 4-wide pipelined candidate evaluation (`CodeScore`, `FullScore`) with software prefetching |
+| `prefetch` | Cache-line prefetch hints (`prfm` on aarch64, `_mm_prefetch` on x86_64) |
+| `prune` | Vamana alpha-pruning (`prune`, `occludes`), with metric-aware signed occlusion checks (including negative `Metric::Ip` distances) |
+| `build` | Entry-point selection, growing parallel batches, out-edge linking, and back-edge pruning |
+| `qlinks` | OOD ratio check, RoarGraph-style query-guided edges, and popular-node extra links |
+| `effort` | Two-stage learned effort table (`L1 = 10` probe -> 8 difficulty bins -> per-target `L2` lookup, ULP-based `within_tie`) |
+| `changes` | Incremental `add`, `delete` (occlusion-aware neighbor repair via `delete_inner`), `update` (retires old slot to `pending_free` and allocates a new slot to prevent phantom inbound edges), slot recycling |
+| `layout` | Post-build BFS node reordering (`permute_rows` in-place cycle permutation) for memory locality |
+| `rng` | Deterministic SplitMix64 RNG |
 
-## Threads
-- **Searches:** a batch is split across the threads asked for; with one thread it runs on the calling thread itself. Each thread keeps its own working memory (seen marks, list) between calls, so a search allocates and clears nothing.
-- **Building:** for each batch of new items, their searches and link choices run in parallel against the map as it was; then the links are written, and the back-links are worked out in parallel and written.
-- **Changes:** one at a time (they need exclusive access); searches only read. The Python package guards this with a read-write lock: searches run side by side, a change waits for running searches to finish, and searches wait for a running change.
+### Research-only modules (`--features research`)
+| Module | Responsibility |
+|---|---|
+| `buckets` | Experimental IVF-style bucket scan (excluded from default builds) |
+| `debug` | Raw graph/distance validation helpers for historical `validate/` scripts |
+
+## End-to-end trace: search (`Index::search` / `Index::search_here`)
+1. `Index::search` / `Index::search_here` -> `Index::search_batch` (`crates/vindex/src/index.rs`) validates query dimensions/finiteness, allocates the `SearchOut` batch arrays, and dispatches sequentially (`search_here`) or across the active Rayon pool (`search`).
+2. Each thread reuses a thread-local `Scratch` (`search.rs`: `Visited` generation array, `SortedList`, `Prepared` quantized query) so the inner graph walk allocates no working buffers in steady state.
+3. `codes.prepare(q, &mut s.prep)` (`codes.rs`) computes scaled query weights (`i16` by default) and `f64` offsets/norms.
+4. For `Effort::Target(t)`: stage 1 walks to `L1 = 10` (`search::walk`) to measure the 10th-candidate distance `z`, maps `z` to one of 8 difficulty bins via `effort.table_array()`, and continues the walk to `L2.max(k)`. For `Effort::List(l)`: walks directly to `l.max(k)` (clamped by graph capacity).
+5. Inside `walk`, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (NEON/SDOT or AVX2+FMA).
+6. `search::finish_rerank` re-scores the top `rerank.max(k)` candidates with exact `float32` vectors (`store.row` + `metric.distance_n`) and writes the final `k` external IDs and exact distances.
+7. If `track_usage` or `audit_budget > 0` is enabled, per-batch counters and lagged-rate Bernoulli spot-check samples merge once under the `monitor` mutex.
+
+## How data sits in memory
+- **Graph links:** flat `Vec<u32>` of `capacity * slots` (`slots ≈ 1.3 * r`), plus `deg: Vec<u32>` and `alive: Vec<u8>`.
+- **Popular extra links:** empty unless clustered query workloads trigger them; flat `extra_at`/`extra_n`/`extra` arrays.
+- **ID mapping:** `ext: Vec<u64>` (`u64::MAX` sentinel for dead/free slots) plus `slot_of: HashMap<u64, u32>`.
+- **Quantized codes:** flat `Vec<u8>` (`dim` bytes/item for SQ8, `dim.div_ceil(32) * 16` bytes/item for SQ4), plus per-dim `low`/`step` and L2 centered `norm2: Vec<f64>`.
+- **Full `float32` vectors:** either in RAM (`Store::Ram`) or memory-mapped from `numbers.f32` (`Store::Mapped`, read-only).
+- **Möbius build space (`Metric::Ip`):** computed during build and **dropped immediately after build** (`self.flipped = None`), then recomputed lazily only if an IP mutation (`add`/`delete`/`update`) occurs.
+- **Memory accounting:** `Index::memory()` reports resident bytes for graph links (including `extra` links), `Store::Ram` vectors + quantized codes, `ext`, `alive`, `slot_of` estimate, `flipped` (if materialized), and `train_q`, plus mapped `numbers.f32` bytes in `full_numbers_on_ssd` when in SSD mode.
+
+## Concurrency & mutation safety
+- **Searches** take a shared read lock (`&self` in Rust; `RwLock::read` in Python) and release the Python GIL (`py.detach`) after copying NumPy inputs into owned aligned C-order buffers. Multiple search calls run concurrently with zero contention on the graph/store; online stats merge once per batch under the `monitor` mutex.
+- **Mutations** (`add`, `delete`, `update`, `adapt_queries`, `refresh_query_links`) take exclusive write access (`&mut self` in Rust; `RwLock::write` in Python).
+- **SSD safety:** `Store::Mapped` refuses `add`/`delete`/`update` with a clean error (`Err` / `ValueError`) rather than panicking.
+- **Pitfall when modifying `update()` or `delete()`:** never overwrite a slot in place on `update()` — inbound edges from other nodes would silently point to the new vector with stale pruning geometry. Always retire the old slot via `delete_inner` (`pending_free`) and allocate a fresh slot.
 
 ## Files on disk
-A saved index is a folder:
-- `meta.bin`: a versioned header with the settings, counts, start item, the learned effort table, the 1-byte copies' low and step per number, and the change counter. It is written last, so a folder without it is never taken for a complete index.
-- `links.u32`, `degree.u32`, `alive.u8`, `ids.u64`, `free.u32`: the map.
-- `extra_n.u8`, `extra.u32`: popular items' extra links (part 3), only when there are any: how many per slot, then all of them in slot order.
-- `codes.u8`: the 1-byte copies.
-- `numbers.f32`: the full numbers, in slot order, so a re-check reads one contiguous row.
-- `train_q.f32`: training questions, only when question links are on.
-- `usage.json`: the usage stats, the spot checks' counts and the spot-checked questions, readable as they are (part 2).
-- `checked_q.f32`: the spot-checked questions' numbers, in `usage.json`'s order.
-- `tuning.json`: what the build's tuning tried and chose, when it ran.
+A saved index is a directory (little-endian binary + JSON):
+- `meta.bin`: versioned header (version 2 appends extensible `key=value` metadata; v1 folders still load). Written **last** so an incomplete save is never treated as valid; `load()` validates all sizes, slot bounds, `start`, and `free.u32` entries before allocating, and re-verifies `meta.bin` against concurrent modification.
+- `links.u32`, `degree.u32`, `alive.u8`, `ids.u64`, `free.u32`: graph and ID state.
+- `extra_n.u8`, `extra.u32`: popular-node extra links (present only when non-empty).
+- `codes.u8`: quantized codes (removed if saving a `code_bits=0` index over an existing folder).
+- `numbers.f32`: full `float32` vectors streamed directly to disk in slot order (zero extra full-dataset copy).
+- `train_q.f32`: training queries (kept only when query links are enabled; stale file removed otherwise).
+- `usage.json`, `checked_q.f32`: online usage stats and spot-check queries.
+- `tuning.json`: build-time self-tuning trial log (when `Tune::Auto` ran with training queries).
 
-Format version 2 adds part 2's settings and facts (such as the items' own gap) at the end of `meta.bin` as text pairs, so later ones need no new version; version 1 folders still load. Part 3's `popular_links` is written only when it is not `auto`, so a folder without extra links still loads in a part 2 build.
-
-Everything is little-endian. Loading checks the header's version and every file's size before trusting anything, and reads each file straight into place.
-
-## The Python package
+## Python package surface
 ```python
 import vindex
+
 idx = vindex.Index(dim, metric="cos", **settings)
-idx.build(X, ids, train_questions=None)
-ids, dists, checks = idx.search(Q, k=10, target=0.95, threads=1)      # learned effort
-ids, dists, checks = idx.search(Q, k=10, list_size=100, threads=1)    # fixed list size
+idx.build(X, ids=None, train_queries=None)
+idx.adapt_queries(Q)                                    # online OOD links + learned effort
+ids, dists, checks = idx.search(q, k=10)                # 1D or 2D; uses target=0.95 once calibrated
+ids, dists, checks = idx.search(Q, k=10, list_size=100) # explicit fixed effort
 idx.add(id, x); idx.delete(id); idx.update(id, x)
-idx.save("folder"); idx = vindex.Index.load("folder", numbers="ssd")
-idx.memory()                                                          # bytes, by part
+idx.diagnostics(); idx.audit(); idx.usage(); idx.memory()
+idx.save("folder"); ssd = vindex.Index.load("folder", vectors="ssd")
 ```
 
-## How each step is checked
-- **Rust unit tests** (`cargo test`): small made-up data where the right answer is known.
-- **Python checks** (`validate/stepN.py`): the real five slices, run through the Python package.
-  - They read the prepared data with numpy from the experiments folder.
-  - They score accuracy with the same tie rule as the experiments: copied, about 60 lines, in `validate/common.py`.
-  - They compare against the experiments' result files.
-  - Each writes `validate/results/stepN.json` and prints PASS or FAIL per check.
-- **No step starts** until the one before it passes.
+## Verification layers
+- **Rust unit tests** (`cargo test --release -p vindex`): bit-for-bit SIMD parity (`metric`, `codes`), graph/pruning invariants, persistence, mutations, tuning, and (under `--all-features`) research buckets.
+- **Rust black-box adversarial suite** ([`crates/vindex/tests/adversarial.rs`](crates/vindex/tests/adversarial.rs)): L2 origin shifts, tiny/huge vector scaling, unbiased audit sampling, large-`k` learned effort, SSD mutation rejection, corrupted `free.u32`, duplicate/reserved IDs, Day-0 + `adapt_queries`.
+- **Python integration & wheel smoke tests** ([`tests/test_package.py`](tests/test_package.py), [`tools/smoke_test_wheel.py`](tools/smoke_test_wheel.py)): 1D/2D search, type stubs & packaging checks, recall@10 >= 0.90 across `cos`/`ip`/`l2`, `cp310-abi3` wheel verification.
