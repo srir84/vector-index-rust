@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use numpy::ndarray::Array2;
-use numpy::{Element, IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{Element, IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 #[cfg(feature = "research")]
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -22,14 +22,27 @@ fn to_py(e: ::vindex::Error) -> PyErr {
 }
 
 /// Normalize a 2D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `(rows, cols, Vec<T>)`
-/// before releasing the GIL. Rejects wrong dtypes without silent casting, converts Fortran/strided/unaligned
-/// views safely in NumPy via `np.require(..., requirements=("C", "A"))`, and prevents concurrent Python races.
+/// before releasing the GIL.
+/// - Fast path (aligned & C-contiguous): copies directly via NumPy C-API flags/pointer with zero Python calls.
+/// - Slow path (Fortran, strided, or unaligned): delegates safely to `np.require(..., requirements=("C", "A"))`.
 fn extract_c_2d<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
     what: &str,
 ) -> PyResult<(usize, usize, Vec<T>)> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, T>>() {
+        let shape = arr.shape();
+        let (rows, cols) = (shape[0], shape[1]);
+        let ptr = arr.data();
+        if arr.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
+            let len = rows.saturating_mul(cols);
+            // SAFETY: `arr` is C-contiguous, naturally aligned for `T`, holds `rows * cols` initialized `T`s,
+            // and the GIL is held while copying into an owned `Vec<T>`.
+            let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+            return Ok((rows, cols, data));
+        }
+    }
     let np = py.import("numpy")?;
     let ndarray = np.getattr("ndarray")?;
     if !obj.is_instance(&ndarray)? {
@@ -45,12 +58,13 @@ fn extract_c_2d<'py, T: Element + Copy>(
     }
     let req = np.call_method1("require", (obj, py.None(), ("C", "A")))?;
     let arr: PyReadonlyArray2<'py, T> = req.extract()?;
-    let shape = arr.as_array().dim();
+    let shape = arr.shape();
+    let (rows, cols) = (shape[0], shape[1]);
     let data = arr
         .as_slice()
         .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?
         .to_vec();
-    Ok((shape.0, shape.1, data))
+    Ok((rows, cols, data))
 }
 
 /// Normalize a 1D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `Vec<T>` before releasing the GIL.
@@ -60,6 +74,16 @@ fn extract_c_1d<'py, T: Element + Copy>(
     dtype_name: &str,
     what: &str,
 ) -> PyResult<Vec<T>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
+        let len = arr.shape()[0];
+        let ptr = arr.data();
+        if arr.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
+            // SAFETY: `arr` is C-contiguous, naturally aligned for `T`, holds `len` initialized `T`s,
+            // and the GIL is held while copying into an owned `Vec<T>`.
+            let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+            return Ok(data);
+        }
+    }
     let np = py.import("numpy")?;
     let ndarray = np.getattr("ndarray")?;
     if !obj.is_instance(&ndarray)? {
@@ -453,26 +477,35 @@ impl PyIndex {
             _ => return Err(PyValueError::new_err("give list_size or target, not both")),
         };
 
-        let np = py.import("numpy")?;
-        let ndarray = np.getattr("ndarray")?;
-        if !q.is_instance(&ndarray)? {
-            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
-        }
-        let ndim: usize = q.getattr("ndim")?.extract()?;
-        let (is_1d, nq, qv) = match ndim {
-            2 => {
+        let (is_1d, nq, qv) = if let Ok(arr2) = q.extract::<PyReadonlyArray2<'py, f32>>() {
+            let shape = arr2.shape();
+            let (rows, cols) = (shape[0], shape[1]);
+            self.check_cols(cols, "q")?;
+            let ptr = arr2.data();
+            if arr2.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                let len = rows.saturating_mul(cols);
+                let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+                (false, rows, data)
+            } else {
                 let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
                 self.check_cols(cols, "q")?;
                 (false, rows, data)
             }
-            1 => {
+        } else if let Ok(arr1) = q.extract::<PyReadonlyArray1<'py, f32>>() {
+            let len = arr1.shape()[0];
+            if len != self.dim {
+                return Err(PyValueError::new_err(format!("q has {len} elements; this index has {}", self.dim)));
+            }
+            let ptr = arr1.data();
+            if arr1.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+                (true, 1, data)
+            } else {
                 let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
-                if data.len() != self.dim {
-                    return Err(PyValueError::new_err(format!("q has {} elements; this index has {}", data.len(), self.dim)));
-                }
                 (true, 1, data)
             }
-            _ => return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array")),
+        } else {
+            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
         };
 
         let pool = if threads > 1 && !is_1d { Some(self.pool(threads)?) } else { None };

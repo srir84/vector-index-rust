@@ -29,14 +29,20 @@ pub struct Codes {
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
     pub a: Vec<f32>,
+    /// Reusable f64 scratch buffer (avoids per-query heap allocation in `prepare`).
+    a64: Vec<f64>,
     pub c: f64,
+    pub c_f32: f32,
     pub qn2: f64,
     pub a16: Vec<i16>,
     pub a8: Vec<i8>,
     pub scale: f64,
+    pub scale_f32: f32,
     pub a8_sum: i64,
     /// Set when integer query quantization would underflow/overflow `lim < 1`, falling back to `a` (f32).
     pub fallback_f32: bool,
+    /// Set when `f32` scale/offset would lose precision (L2 or extreme subnormal/huge scales).
+    pub use_f64: bool,
 }
 
 const LEVELS: f32 = 255.0;
@@ -171,36 +177,48 @@ impl Codes {
     }
 
     /// Prepare a query once; then `distance` is one pass over the copy's bytes.
-    /// For L2, both `q` and decoded copies are centered at `low` and norms/offsets are kept in `f64`
-    /// so origin shifts and tiny/large scales cannot suffer f32 cancellation or scale underflow.
+    /// Reuses buffers inside `out` for zero heap allocations in steady state. Uses pure `f32` on the
+    /// hot search loop for normal-scale `Cos`/`Ip` queries and `f64` for `L2` and extreme scales.
     pub fn prepare(&self, q: &[f32], out: &mut Prepared) {
         out.a.clear();
+        out.a64.clear();
         out.fallback_f32 = false;
-        let mut a64 = Vec::with_capacity(self.dim);
+        let mut top = 0f64;
         if self.metric == Metric::L2 {
             let mut qn2 = 0f64;
             for j in 0..self.dim {
                 let dq = q[j] as f64 - self.low[j] as f64;
                 qn2 += dq * dq;
                 let w = dq * self.step[j] as f64;
-                a64.push(w);
+                top = top.max(w.abs());
+                out.a64.push(w);
                 out.a.push(w as f32);
             }
             out.c = 0.0;
+            out.c_f32 = 0.0;
             out.qn2 = qn2;
+            out.use_f64 = true;
         } else {
-            let mut c = 0f64;
+            let c32 = crate::metric::dot(q, &self.low);
+            let c64 = if c32.is_finite() {
+                c32 as f64
+            } else {
+                q.iter().zip(&self.low).map(|(&x, &l)| x as f64 * l as f64).sum::<f64>()
+            };
             for j in 0..self.dim {
-                let qj = q[j] as f64;
-                c += qj * self.low[j] as f64;
-                let w = qj * self.step[j] as f64;
-                a64.push(w);
+                let w = q[j] as f64 * self.step[j] as f64;
+                top = top.max(w.abs());
+                out.a64.push(w);
                 out.a.push(w as f32);
             }
-            out.c = c;
+            out.c = c64;
+            out.c_f32 = c32;
             out.qn2 = 0.0;
+            out.use_f64 = !c32.is_finite();
         }
         if self.qbits == 32 {
+            out.scale = 1.0;
+            out.scale_f32 = 1.0;
             return;
         }
         // Integer query quantization: keep worst-case `dim`-element dot sum strictly inside `i32`.
@@ -211,27 +229,48 @@ impl Codes {
         };
         if lim < 1.0 {
             out.fallback_f32 = true;
+            out.scale = 1.0;
+            out.scale_f32 = 1.0;
             return;
         }
-        let top = a64.iter().fold(0f64, |m, &v| m.max(v.abs()));
-        out.scale = if top > 0.0 && top.is_finite() { top / lim } else { 1.0 };
+        let scale = if top > 0.0 && top.is_finite() { top / lim } else { 1.0 };
+        let scale32 = scale as f32;
+        out.scale = scale;
+        out.scale_f32 = scale32;
+        if !(scale32 > 0.0 && scale32.is_finite()) {
+            out.use_f64 = true;
+        }
         let inv = if top > 0.0 && top.is_finite() { lim / top } else { 0.0 };
         if self.qbits == 16 {
             out.a16.clear();
-            out.a16.extend(a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i16));
+            out.a16.extend(out.a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i16));
             if self.bits == 4 {
                 out.a16.resize(self.row_bytes() * 2, 0); // padded tail of the last 32-element block
             }
         } else {
             out.a8.clear();
-            out.a8.extend(a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i8));
+            out.a8.extend(out.a64.iter().map(|&v| (v * inv).round().clamp(-lim, lim) as i8));
             out.a8_sum = out.a8.iter().map(|&v| v as i64).sum();
         }
     }
 
-    /// The query's sum against the copy's bytes, `sum(a * byte)`, in `f64` to avoid scale underflow or cancellation.
+    /// Fast `f32` sums for normal-scale `Cos`/`Ip` queries.
     #[inline]
-    fn sums<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f64; N] {
+    fn sums_f32<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f32; N] {
+        if p.fallback_f32 {
+            return dot_u8_n(&p.a, rows);
+        }
+        match self.qbits {
+            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale_f32 * v as f32),
+            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale_f32 * v as f32),
+            8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale_f32 * (v as i64 + 128i64 * p.a8_sum) as f32),
+            _ => dot_u8_n(&p.a, rows),
+        }
+    }
+
+    /// High-precision `f64` sums used for `L2` (norm cancellation) and extreme-scale `Cos`/`Ip`.
+    #[inline]
+    fn sums_f64<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f64; N] {
         if p.fallback_f32 {
             return dot_u8_n(&p.a, rows).map(|v| v as f64);
         }
@@ -246,7 +285,15 @@ impl Codes {
     /// Distance from a prepared query to the copy in `slot`.
     #[inline]
     pub fn distance(&self, p: &Prepared, slot: usize) -> f32 {
-        let s = p.c + self.sums(p, [self.row(slot)])[0];
+        if !p.use_f64 {
+            let s = p.c_f32 + self.sums_f32(p, [self.row(slot)])[0];
+            return match self.metric {
+                Metric::Cos => 1.0 - s,
+                Metric::Ip => -s,
+                Metric::L2 => unreachable!(),
+            };
+        }
+        let s = p.c + self.sums_f64(p, [self.row(slot)])[0];
         let d = match self.metric {
             Metric::Cos => 1.0 - s,
             Metric::Ip => -s,
@@ -258,7 +305,20 @@ impl Codes {
     /// `distance(p, slot)` for several copies at once, each to the last bit as `distance` gives it.
     #[inline]
     pub fn distance_n<const N: usize>(&self, p: &Prepared, slots: [usize; N]) -> [f32; N] {
-        let dots = self.sums(p, slots.map(|u| self.row(u)));
+        if !p.use_f64 {
+            let dots = self.sums_f32(p, slots.map(|u| self.row(u)));
+            let mut out = [0f32; N];
+            for r in 0..N {
+                let s = p.c_f32 + dots[r];
+                out[r] = match self.metric {
+                    Metric::Cos => 1.0 - s,
+                    Metric::Ip => -s,
+                    Metric::L2 => unreachable!(),
+                };
+            }
+            return out;
+        }
+        let dots = self.sums_f64(p, slots.map(|u| self.row(u)));
         let mut out = [0f32; N];
         for r in 0..N {
             let s = p.c + dots[r];
@@ -295,9 +355,15 @@ pub fn dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N]) -> [f32; N] {
     assert!(cs.iter().all(|c| c.len() == n), "copies must have the question's length");
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2 and FMA were checked above; every copy has `n` bytes.
-        return unsafe { avx2_fma_dot_u8_n(a, cs, blocks) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX-512F and FMA were checked above; every copy has `n` bytes.
+            return unsafe { avx512f_dot_u8_n(a, cs, blocks) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were checked above; every copy has `n` bytes.
+            return unsafe { avx2_fma_dot_u8_n(a, cs, blocks) };
+        }
     }
     let mut out = [0f32; N];
     #[cfg(target_arch = "aarch64")]
@@ -348,6 +414,38 @@ pub fn dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N]) -> [f32; N] {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn avx512f_dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N], blocks: usize) -> [f32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut out = [0f32; N];
+    let mut acc = [_mm512_setzero_ps(); N];
+    let ap = a.as_ptr();
+    for b in 0..blocks {
+        let o = b * LANES;
+        let x = _mm512_loadu_ps(ap.add(o));
+        for r in 0..N {
+            let y = _mm_loadu_si128(cs[r].as_ptr().add(o) as *const __m128i);
+            let f = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(y));
+            acc[r] = _mm512_fmadd_ps(f, x, acc[r]);
+        }
+    }
+    for r in 0..N {
+        let mut lanes = [0f32; LANES];
+        _mm512_storeu_ps(lanes.as_mut_ptr(), acc[r]);
+        let mut s = 0f32;
+        for v in lanes {
+            s += v;
+        }
+        for i in blocks * LANES..n {
+            s = (*cs[r].as_ptr().add(i) as f32).mul_add(*ap.add(i), s);
+        }
+        out[r] = s;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn avx2_fma_dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N], blocks: usize) -> [f32; N] {
     use std::arch::x86_64::*;
@@ -393,9 +491,22 @@ pub fn dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     assert!(cs.iter().all(|c| c.len() == n), "copies must have the question's length");
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was checked above; every copy has `n` bytes.
-        return unsafe { avx2_dot_u8_i16_n(a, cs, blocks) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+        {
+            // SAFETY: AVX-512F + BW + VNNI checked above; every copy has `n` bytes.
+            return unsafe { avx512vnni_dot_u8_i16_n(a, cs) };
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+            // SAFETY: AVX-512F + BW checked above; every copy has `n` bytes.
+            return unsafe { avx512bw_dot_u8_i16_n(a, cs) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was checked above; every copy has `n` bytes.
+            return unsafe { avx2_dot_u8_i16_n(a, cs, blocks) };
+        }
     }
     let mut out = [0i32; N];
     #[cfg(target_arch = "aarch64")]
@@ -429,6 +540,62 @@ pub fn dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
         for i in blocks * LANES..n {
             out[r] += a[i] as i32 * cs[r][i] as i32;
         }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn avx512vnni_dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let blocks32 = n / 32;
+    let mut acc = [_mm512_setzero_si512(); N];
+    let ap = a.as_ptr();
+    for b in 0..blocks32 {
+        let o = b * 32;
+        let q16 = _mm512_loadu_si512(ap.add(o) as *const _);
+        for r in 0..N {
+            let y = _mm256_loadu_si256(cs[r].as_ptr().add(o) as *const __m256i);
+            let c16 = _mm512_cvtepu8_epi16(y);
+            acc[r] = _mm512_dpwssd_epi32(acc[r], q16, c16);
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        let mut s = hsum_i32_avx512(acc[r]);
+        for i in blocks32 * 32..n {
+            s += *ap.add(i) as i32 * *cs[r].as_ptr().add(i) as i32;
+        }
+        out[r] = s;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn avx512bw_dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let blocks32 = n / 32;
+    let mut acc = [_mm512_setzero_si512(); N];
+    let ap = a.as_ptr();
+    for b in 0..blocks32 {
+        let o = b * 32;
+        let q16 = _mm512_loadu_si512(ap.add(o) as *const _);
+        for r in 0..N {
+            let y = _mm256_loadu_si256(cs[r].as_ptr().add(o) as *const __m256i);
+            let c16 = _mm512_cvtepu8_epi16(y);
+            acc[r] = _mm512_add_epi32(acc[r], _mm512_madd_epi16(q16, c16));
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        let mut s = hsum_i32_avx512(acc[r]);
+        for i in blocks32 * 32..n {
+            s += *ap.add(i) as i32 * *cs[r].as_ptr().add(i) as i32;
+        }
+        out[r] = s;
     }
     out
 }
@@ -470,9 +637,22 @@ pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     let nb = cs[0].len();
     assert!(nb.is_multiple_of(16) && a.len() == nb * 2 && cs.iter().all(|c| c.len() == nb), "4-bit rows come in blocks of 16 bytes");
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
-        return unsafe { avx2_dot_u4_i16_n(a, cs, nb) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+        {
+            // SAFETY: AVX-512F + BW + VNNI checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+            return unsafe { avx512vnni_dot_u4_i16_n(a, cs, nb) };
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+            // SAFETY: AVX-512F + BW checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+            return unsafe { avx512bw_dot_u4_i16_n(a, cs, nb) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+            return unsafe { avx2_dot_u4_i16_n(a, cs, nb) };
+        }
     }
     let mut out = [0i32; N];
     #[cfg(target_arch = "aarch64")]
@@ -509,6 +689,58 @@ pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
             let byte = cs[r][block * 16 + w % 16];
             out[r] += a[i] as i32 * if w < 16 { byte & 0x0F } else { byte >> 4 } as i32;
         }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn avx512vnni_dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N], nb: usize) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let low4 = _mm_set1_epi8(0x0F);
+    let mut acc = [_mm512_setzero_si512(); N];
+    let ap = a.as_ptr();
+    for b in 0..nb / 16 {
+        let (o, ob) = (b * 32, b * 16);
+        let q16 = _mm512_loadu_si512(ap.add(o) as *const _);
+        for r in 0..N {
+            let y = _mm_loadu_si128(cs[r].as_ptr().add(ob) as *const __m128i);
+            let lo_u8 = _mm_and_si128(y, low4);
+            let hi_u8 = _mm_and_si128(_mm_srli_epi16::<4>(y), low4);
+            let u8_32 = _mm256_set_m128i(hi_u8, lo_u8);
+            let c16 = _mm512_cvtepu8_epi16(u8_32);
+            acc[r] = _mm512_dpwssd_epi32(acc[r], q16, c16);
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        out[r] = hsum_i32_avx512(acc[r]);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn avx512bw_dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N], nb: usize) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let low4 = _mm_set1_epi8(0x0F);
+    let mut acc = [_mm512_setzero_si512(); N];
+    let ap = a.as_ptr();
+    for b in 0..nb / 16 {
+        let (o, ob) = (b * 32, b * 16);
+        let q16 = _mm512_loadu_si512(ap.add(o) as *const _);
+        for r in 0..N {
+            let y = _mm_loadu_si128(cs[r].as_ptr().add(ob) as *const __m128i);
+            let lo_u8 = _mm_and_si128(y, low4);
+            let hi_u8 = _mm_and_si128(_mm_srli_epi16::<4>(y), low4);
+            let u8_32 = _mm256_set_m128i(hi_u8, lo_u8);
+            let c16 = _mm512_cvtepu8_epi16(u8_32);
+            acc[r] = _mm512_add_epi32(acc[r], _mm512_madd_epi16(q16, c16));
+        }
+    }
+    let mut out = [0i32; N];
+    for r in 0..N {
+        out[r] = hsum_i32_avx512(acc[r]);
     }
     out
 }
@@ -555,9 +787,19 @@ pub fn dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N]) -> [i32; N] {
         return unsafe { aarch64_dotprod_dot_u8_i8_n(a, cs, blocks) };
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was checked at runtime above; every copy has `n` bytes.
-        return unsafe { avx2_dot_u8_i8_n(a, cs, blocks) };
+    {
+        if n <= 65_536
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+        {
+            // SAFETY: AVX-512F + BW + VNNI checked above; `n <= 65_536` guarantees no per-lane i32 overflow.
+            return unsafe { avx512vnni_dot_u8_i8_n(a, cs) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was checked at runtime above; every copy has `n` bytes.
+            return unsafe { avx2_dot_u8_i8_n(a, cs, blocks) };
+        }
     }
     let mut out = [0i32; N];
     for r in 0..N {
@@ -598,6 +840,49 @@ unsafe fn aarch64_dotprod_dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N], 
         out[r] = s;
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn avx512vnni_dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N]) -> [i32; N] {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let blocks64 = n / 64;
+    let ones = _mm512_set1_epi8(1);
+    let mut q_sum_acc = _mm512_setzero_si512();
+    let mut acc = [_mm512_setzero_si512(); N];
+    let ap = a.as_ptr();
+    for b in 0..blocks64 {
+        let o = b * 64;
+        let q = _mm512_loadu_si512(ap.add(o) as *const _);
+        q_sum_acc = _mm512_dpbusd_epi32(q_sum_acc, ones, q);
+        for r in 0..N {
+            let c = _mm512_loadu_si512(cs[r].as_ptr().add(o) as *const _);
+            acc[r] = _mm512_dpbusd_epi32(acc[r], c, q);
+        }
+    }
+    let bias = 128i64 * hsum_i32_avx512(q_sum_acc) as i64;
+    let mut out = [0i32; N];
+    for r in 0..N {
+        let mut lanes = [0i32; 16];
+        _mm512_storeu_si512(lanes.as_mut_ptr() as *mut _, acc[r]);
+        let mut s: i64 = lanes.iter().map(|&v| v as i64).sum::<i64>() - bias;
+        for i in blocks64 * 64..n {
+            s += *ap.add(i) as i64 * (*cs[r].as_ptr().add(i) as i64 - 128);
+        }
+        out[r] = s as i32;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[inline]
+unsafe fn hsum_i32_avx512(v: std::arch::x86_64::__m512i) -> i32 {
+    use std::arch::x86_64::*;
+    let lo = _mm512_castsi512_si256(v);
+    let hi = _mm512_extracti64x4_epi64::<1>(v);
+    hsum_i32_avx2(_mm256_add_epi32(lo, hi))
 }
 
 #[cfg(target_arch = "x86_64")]

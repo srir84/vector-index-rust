@@ -1,11 +1,13 @@
 # vindex
 
 [![CI](https://github.com/srir84/vector-index-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/srir84/vector-index-rust/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/vindex-rs)](https://pypi.org/project/vindex-rs/)
+[![crates.io](https://img.shields.io/crates/v/vindex)](https://crates.io/crates/vindex)
 [![Release](https://img.shields.io/github/v/release/srir84/vector-index-rust)](https://github.com/srir84/vector-index-rust/releases)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live%20results-blue)](https://srir84.github.io/vector-index-rust/page/results.html)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**Self-tuning vector search in Rust (ARM NEON/SDOT + x86_64 AVX2/FMA) + Python — 1.12×–2.08× faster than ScaNN, Faiss, Glass, and RoarGraph on 9/13 public VIBE datasets.**
+**Self-tuning vector search in Rust (ARM NEON/SDOT + x86_64 AVX2/AVX-512/VNNI) + Python — 1.12×–2.08× faster than ScaNN, Faiss, Glass, and RoarGraph on 9/13 public VIBE datasets.**
 
 ![vindex against the fastest other index tried, on 13 public datasets](diagrams/benchmark.png)
 <sub>Single-core QPS at 95% recall@10 on an Apple M3 Max across 13 VIBE datasets (188k–1.45M vectors). Full charts & caveats: <a href="https://srir84.github.io/vector-index-rust/page/results.html">live benchmark dashboard</a>.</sub>
@@ -17,7 +19,7 @@ vindex is a **self-tuning** vector index. Give it vectors and sample queries, an
 ## Why it's interesting
 - **Self-tuning out of the box:** pass sample queries (`train_queries=Q`) and `vindex` benchmarks candidate degree/slack on a sample and 8-bit vs 4-bit codes, rerank depth, and popular-node links on the full index (`tune="auto"` is the default whenever training queries are provided), learns per-query search effort so you ask for `target=0.95` instead of guessing `ef`, and spot-checks its own recall while in use (`idx.audit()`).
 - **Zero-config Day 0, adaptable online:** no sample queries yet? `idx.build(X)` skips trial builds and finishes immediately without IDs or training queries; call `idx.adapt_queries(Q)` later to detect OOD queries, add query-guided links, and calibrate recall-targeted search without rebuilding.
-- **Fast on Apple Silicon, portable on x86_64 & ARM64:** on one core of an M3 Max, 1.12× to 2.08× faster than the fastest other index tried on 9 of 13 public VIBE datasets, level on 2, slower on 2. Runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA kernels build on standard stable Rust (`>= 1.88`; macOS 27 requires `>= 1.93`) with no `-C target-cpu=native` lock-in.
+- **Fast on Apple Silicon, portable on x86_64 & ARM64:** on one core of an M3 Max, 1.12× to 2.08× faster than the fastest other index tried on 9 of 13 public VIBE datasets, level on 2, slower on 2. Runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA / AVX-512 (F/BW/VNNI) kernels build on standard stable Rust (`>= 1.89`; macOS 27 requires `>= 1.93`) with no `-C target-cpu=native` lock-in.
 - **Handles hard OOD & MIPS queries:** on chatbot attention vectors (maximum inner product), Möbius build space + query-guided links + popular-node extra edges make it 1.75× to 1.95× as fast as RoarGraph (Faiss HNSW never reaches 95%). On text-to-image search it is 2.08× (LAION) and 1.38× (ImageNet) as fast as Faiss IVF-PQ, and level with Glass on Yandex (0.93×).
 - **Changes in place:** add, delete (with occlusion-aware neighbor repair), and update items without a rebuild. After adding 10%, deleting 10%, and updating 10% (with periodic query-link refresh on OOD datasets; call `refresh_query_links()` after bulk writes or set `qlinks_refresh_every=3000`), no dataset lost more than 0.90 points of recall@10 vs. a fresh build across all 13 datasets ([docs/research/REPORT.md](docs/research/REPORT.md)).
 - **Checked in the open:** scripts recompute the benchmark tables and dashboard from the raw result files, and the full 5-part history — misses included — is preserved in [docs/research/](docs/research/).
@@ -33,25 +35,37 @@ Queries per second on one core of an Apple M3 Max at 95% mean recall@10, on 13 p
 The others include Google's ScaNN, Meta's Faiss (HNSW, HNSW-SQ8 and IVF-PQ), and the research indexes Glass, RoarGraph, CoreNN and LoRANN.
 
 **The catches,** in short ([docs/BENCHMARK.md](docs/BENCHMARK.md) has them all, with every number):
-- **Measured on Apple M3 Max only.** The 13-dataset numbers were measured with a profile-guided build on Apple Silicon (where Glass's ARM kernels are switched off upstream). Runtime-dispatched x86_64 AVX2+FMA kernels were added after that benchmark freeze; x86_64 Linux server numbers have not yet been benchmarked and added here.
+- **Measured on Apple M3 Max only.** The 13-dataset numbers were measured with a profile-guided build on Apple Silicon (where Glass's ARM kernels are switched off upstream). Runtime-dispatched x86_64 AVX-512 (F/BW/VNNI) and AVX2+FMA kernels were added after that benchmark freeze; x86_64 Linux server numbers have not yet been benchmarked and added here.
 - **We set the rivals up.** Most were tuned over a small grid of settings on sample queries, widened where a pick sat at the edge. Glass and RoarGraph ran only on the datasets where they led on 100,000-item samples. Their authors may know better settings.
 - **Only one dataset was untouched until the end.** GloVe-100 was kept out until the code was frozen, and vindex came third on it. Eight others were each held back for one round, and test queries measured progress between rounds, though they never picked vindex's settings.
 
-## Try it in 5 minutes
+## Install
 
-**Just want to verify the Rust core (macOS or Linux, stable Rust `>= 1.88`, no data downloads)?**
+**Python** (prebuilt `cp310-abi3` wheels for Linux `x86_64`/`aarch64` and macOS Apple Silicon; imports as `import vindex`):
+```sh
+pip install vindex-rs
+```
+
+**Rust** (pure Rust crate, no Python dependency):
+```sh
+cargo add vindex
+```
+
+## Try it from source (with the interactive playground)
+
+**Verify the Rust core (macOS or Linux, stable Rust `>= 1.89`, no data downloads):**
 ```sh
 git clone https://github.com/srir84/vector-index-rust.git
 cd vector-index-rust
 cargo test --release -p vindex
 ```
 
-**Build the Python package and run the interactive playground** (macOS or Linux; requires stable [rustup](https://rustup.rs) `>= 1.88`, or `>= 1.93` on macOS 27, and [uv](https://docs.astral.sh/uv/)):
+**Build the Python package from source and run the interactive playground** (macOS or Linux; requires stable [rustup](https://rustup.rs) `>= 1.89`, or `>= 1.93` on macOS 27, and [uv](https://docs.astral.sh/uv/)):
 
 ```sh
 uv venv --python 3.13 .venv
 uv pip install --python .venv numpy maturin h5py
-tools/build_py.sh                                    # prints "vindex 0.1.0 built and loads"
+tools/build_py.sh                                    # prints "vindex 0.2.0 built and loads"
 .venv/bin/python playground/play.py run yi-128-ip    # downloads 0.27 GB, builds, searches, checks every answer
 .venv/bin/python playground/play.py ui               # or the same in a browser: http://127.0.0.1:8035/
 ```
@@ -108,7 +122,7 @@ ssd = vindex.Index.load("my_index", vectors="ssd")             # mmap full vecto
 None of these parts is new on its own. The work is in combining them cleanly, unbiased online auditing, and portable SIMD execution. [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) names the published work each part builds on, [docs/BENCHMARK.md](docs/BENCHMARK.md#what-each-piece-adds) measures what each adds, and [docs/DESIGN.md](docs/DESIGN.md) goes deeper.
 
 **Start reading the Rust core at:**
-- [`crates/vindex/src/codes.rs`](crates/vindex/src/codes.rs) — 8-bit and 4-bit quantized vector packing with runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA scoring
+- [`crates/vindex/src/codes.rs`](crates/vindex/src/codes.rs) — 8-bit and 4-bit quantized vector packing with runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA / AVX-512 (F/BW/VNNI) scoring
 - [`crates/vindex/src/effort.rs`](crates/vindex/src/effort.rs) — learned per-query early-stopping table for recall-targeted search
 - [`crates/vindex/src/qlinks.rs`](crates/vindex/src/qlinks.rs) — automatic OOD detection and query-guided edges (text → image, attention heads)
 - [`crates/vindex/src/search.rs`](crates/vindex/src/search.rs) — Vamana graph walk and 4-wide pipelined candidate scoring (`score.rs`)
@@ -133,7 +147,7 @@ validate/ tools/    reproducible validation checks & report/chart generators
 
 **Not designed for:**
 - **Filtered / metadata search:** no predicate filtering (`WHERE year = 2024`), hybrid BM25, or distributed sharding.
-- **Unverified x86_64 server benchmark parity:** runtime-dispatched AVX2+FMA kernels are implemented and CI-tested on Linux x86_64, but the 13-dataset rival comparison table was measured on an Apple M3 Max only.
+- **Unverified x86_64 server benchmark parity:** runtime-dispatched AVX-512 (F/BW/VNNI) and AVX2+FMA kernels are implemented (with AVX2+FMA CI-tested on Linux x86_64), but the 13-dataset rival comparison table was measured on an Apple M3 Max only.
 - **Ultra-fast self-tuned builds:** Day-0 `idx.build(X)` without training queries skips trial builds and is fast, and `tune="off"` skips trials even with training queries; full self-tuning (`tune="auto"` with `train_queries`) takes 1.4× to 24× as long as the fastest rival (454× on GIST1M vs LoRANN's 2s build).
 - **Tight memory & read-only SSD mode:** in RAM mode, `vindex` uses 0.92× to 2.13× the memory per item of the fastest rival; `Index.load(path, vectors="ssd")` mmaps `numbers.f32` from SSD to cut RAM (at 2–23× lower QPS), but refuses `add`/`delete`/`update` — load with `vectors="ram"` for mutations.
 - **Scale beyond ~1.5M vectors or GPU acceleration:** tested up to 1.45M items on CPU only.

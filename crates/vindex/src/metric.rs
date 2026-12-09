@@ -92,9 +92,15 @@ pub fn dot_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
     assert!(xs.iter().all(|x| x.len() == n), "rows must have the question's length");
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
-        return unsafe { avx2_fma_dot_or_l2_n::<N, false>(q, xs, blocks) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX-512F and FMA were checked above; all rows have length `n`.
+            return unsafe { avx512f_dot_or_l2_n::<N, false>(q, xs, blocks) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
+            return unsafe { avx2_fma_dot_or_l2_n::<N, false>(q, xs, blocks) };
+        }
     }
     let mut out = blocks_n(q, xs, blocks, false);
     for r in 0..N {
@@ -112,9 +118,15 @@ pub fn l2sq_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
     assert!(xs.iter().all(|x| x.len() == n), "rows must have the question's length");
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
-        return unsafe { avx2_fma_dot_or_l2_n::<N, true>(q, xs, blocks) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX-512F and FMA were checked above; all rows have length `n`.
+            return unsafe { avx512f_dot_or_l2_n::<N, true>(q, xs, blocks) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
+            return unsafe { avx2_fma_dot_or_l2_n::<N, true>(q, xs, blocks) };
+        }
     }
     let mut out = blocks_n(q, xs, blocks, true);
     for r in 0..N {
@@ -122,6 +134,51 @@ pub fn l2sq_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
             let t = q[i] - xs[r][i];
             out[r] = t.mul_add(t, out[r]);
         }
+    }
+    out
+}
+
+/// Runtime-dispatched x86_64 AVX-512F + FMA kernel: processes all 16 `f32` lanes in one `__m512` register
+/// and reduces pairwise in the exact order of `portable::sum_lanes` (bit-for-bit identical to NEON and AVX2).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn avx512f_dot_or_l2_n<const N: usize, const SQ: bool>(
+    q: &[f32],
+    xs: [&[f32]; N],
+    blocks: usize,
+) -> [f32; N] {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let mut out = [0f32; N];
+    let mut acc = [_mm512_setzero_ps(); N];
+    let qp = q.as_ptr();
+    for c in 0..blocks {
+        let o = c * LANES;
+        let x = _mm512_loadu_ps(qp.add(o));
+        for r in 0..N {
+            let y = _mm512_loadu_ps(xs[r].as_ptr().add(o));
+            if SQ {
+                let t = _mm512_sub_ps(x, y);
+                acc[r] = _mm512_fmadd_ps(t, t, acc[r]);
+            } else {
+                acc[r] = _mm512_fmadd_ps(x, y, acc[r]);
+            }
+        }
+    }
+    for r in 0..N {
+        let v8 = _mm256_add_ps(_mm512_castps512_ps256(acc[r]), _mm512_extractf32x8_ps::<1>(acc[r]));
+        let v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps::<1>(v8));
+        let v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+        let mut s = _mm_cvtss_f32(_mm_add_ss(v2, _mm_shuffle_ps::<1>(v2, v2)));
+        for i in blocks * LANES..n {
+            if SQ {
+                let t = *qp.add(i) - *xs[r].as_ptr().add(i);
+                s = t.mul_add(t, s);
+            } else {
+                s = (*qp.add(i)).mul_add(*xs[r].as_ptr().add(i), s);
+            }
+        }
+        out[r] = s;
     }
     out
 }

@@ -3,11 +3,11 @@ requires = ["maturin>=1.14,<2"]
 build-backend = "maturin"
 
 [project]
-name = "vindex"
-version = "0.1.0"
+name = "vindex-rs"
+version = "0.2.0"
 description = "Self-tuning embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
 readme = "../../README.md"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 keywords = ["vector-search", "ann", "embeddings", "similarity-search", "mips", "rust"]
@@ -34,5 +34,4 @@ Issues = "https://github.com/srir84/vector-index-rust/issues"
 features = ["pyo3/extension-module", "pyo3/abi3-py310"]
 python-source = "python"
 module-name = "vindex._vindex"
-include = [{ path = "../../LICENSE", format = ["sdist", "wheel"] }]
 exclude = ["**/__pycache__/**", "**/*.pyc"]
