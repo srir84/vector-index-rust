@@ -4,6 +4,8 @@
 //! - `Ip` ("best score"): `-dot(q, x)`.
 //! - `L2`: squared straight-line distance.
 
+#![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
+
 /// The closeness formula.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
@@ -409,5 +411,35 @@ mod tests {
         assert_eq!(Metric::L2.distance(&[1.0, 2.0], &[3.0, 5.0]), 13.0);
         assert_eq!(Metric::from_name("ip"), Some(Metric::Ip));
         assert_eq!(Metric::from_name("nope"), None);
+    }
+
+    #[test]
+    fn direct_simd_backends_match_portable() {
+        let mut r = crate::rng::Rng::new(78);
+        for n in [0usize, 1, 7, 15, 16, 17, 31, 32, 64, 128, 255] {
+            let mut v = || (0..n).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect::<Vec<f32>>();
+            let (q, a, b, c, d) = (v(), v(), v(), v(), v());
+            let xs = [&a[..], &b[..], &c[..], &d[..]];
+            let want_dot: [u32; 4] = xs.map(|x| portable::dot(&q, x).to_bits());
+            let want_l2: [u32; 4] = xs.map(|x| portable::l2sq(&q, x).to_bits());
+            assert_eq!(dot_n(&q, xs).map(f32::to_bits), want_dot);
+            assert_eq!(l2sq_n(&q, xs).map(f32::to_bits), want_l2);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let blocks = n / LANES;
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    // SAFETY: avx2 + fma checked above; all slices have length `n`.
+                    assert_eq!(unsafe { avx2_fma_dot_or_l2_n::<4, false>(&q, xs, blocks) }.map(f32::to_bits), want_dot);
+                    // SAFETY: avx2 + fma checked above; all slices have length `n`.
+                    assert_eq!(unsafe { avx2_fma_dot_or_l2_n::<4, true>(&q, xs, blocks) }.map(f32::to_bits), want_l2);
+                }
+                if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
+                    // SAFETY: avx512f + fma checked above; all slices have length `n`.
+                    assert_eq!(unsafe { avx512f_dot_or_l2_n::<4, false>(&q, xs, blocks) }.map(f32::to_bits), want_dot);
+                    // SAFETY: avx512f + fma checked above; all slices have length `n`.
+                    assert_eq!(unsafe { avx512f_dot_or_l2_n::<4, true>(&q, xs, blocks) }.map(f32::to_bits), want_l2);
+                }
+            }
+        }
     }
 }

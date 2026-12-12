@@ -1,6 +1,8 @@
 //! Asking the chip to start loading memory before it is needed, so several reads overlap instead of waiting
 //! one after another. Hints only: results never change.
 
+#![allow(unsafe_code)]
+
 /// The chip's cache line: 128 bytes on Apple's M chips (`sysctl hw.cachelinesize`), 64 on most others.
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
 pub const LINE: usize = 128;

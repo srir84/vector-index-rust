@@ -333,7 +333,13 @@ impl BeamHeaps {
         }
     }
 
-    fn advance<S: Score, const RECORD: bool>(&mut self, g: &Graph, visited: &mut Visited, sc: &mut S, limit: usize) -> Option<u64> {
+    fn advance<S: Score, const RECORD: bool, const CHECK_ALIVE: bool>(
+        &mut self,
+        g: &Graph,
+        visited: &mut Visited,
+        sc: &mut S,
+        limit: usize,
+    ) -> Option<u64> {
         let mut checks = 0;
         let mut fresh = [0u32; 256];
         let mut ds = [0f32; 256];
@@ -397,6 +403,9 @@ impl BeamHeaps {
             };
             for links in [g.links(node), g.extra_links(node)] {
                 for &v in links {
+                    if CHECK_ALIVE && !g.is_alive(v as usize) {
+                        continue;
+                    }
                     let take = visited.visit(v);
                     fresh[n] = v;
                     n += take as usize;
@@ -416,10 +425,11 @@ impl BeamHeaps {
     }
 }
 
-/// Run the same walk on a graph with no tombstones. When a distance is NaN,
-/// the caller restarts with the sorted list to preserve its comparison semantics.
+/// Run the same walk with ordered heaps; when `CHECK_ALIVE` is true, dead tombstones are filtered
+/// out before scoring (matching `walk_with::<S, true>` bit-for-bit). When a distance is NaN, the
+/// caller restarts with the sorted list to preserve its comparison semantics.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn heap_walk<S: Score>(
+pub(crate) fn heap_walk_with<S: Score, const CHECK_ALIVE: bool>(
     g: &Graph,
     start: u32,
     visited: &mut Visited,
@@ -445,10 +455,10 @@ pub(crate) fn heap_walk<S: Score>(
         visited.mark(start);
         let mut checks = if record_stage1 {
             heaps.add::<true>(start, d, first);
-            1 + heaps.advance::<S, true>(g, visited, sc, first)?
+            1 + heaps.advance::<S, true, CHECK_ALIVE>(g, visited, sc, first)?
         } else {
             heaps.add::<false>(start, d, first);
-            1 + heaps.advance::<S, false>(g, visited, sc, first)?
+            1 + heaps.advance::<S, false, CHECK_ALIVE>(g, visited, sc, first)?
         };
         // Learned effort stops stage 1 with at most L1+1 entries; find the L1-th (runner-up) without
         // relying on BinaryHeap's internal slice layout (kept.len() <= 11 here).
@@ -471,9 +481,9 @@ pub(crate) fn heap_walk<S: Score>(
             debug_assert!(record_stage1, "stage growth requires stage-1 candidate recording");
             heaps.activate(next);
             checks += if reads > next {
-                heaps.advance::<S, true>(g, visited, sc, next)?
+                heaps.advance::<S, true, CHECK_ALIVE>(g, visited, sc, next)?
             } else {
-                heaps.advance::<S, false>(g, visited, sc, next)?
+                heaps.advance::<S, false, CHECK_ALIVE>(g, visited, sc, next)?
             };
         }
         if reads <= next || !record_stage1 {
@@ -492,10 +502,18 @@ pub(crate) fn heap_walk<S: Score>(
         }
         Some(checks)
     })();
-    // Cap retained per-worker payload allocation after pathological equal-distance walks without
-    // thrashing glibc mmap/munmap on normal high-recall searches.
+    // Clear lengths FIRST so `shrink_to` can actually reclaim excess capacity after pathological walks
+    // (on both normal and NaN exit) without thrashing allocations on ordinary high-recall searches.
+    heaps.items.clear();
+    heaps.candidates.clear();
+    heaps.kept.clear();
+    heaps.pending.clear();
+    let keep_cap = list.cap.saturating_mul(8).max(4096);
     if heaps.items.capacity() > 65_536 && heaps.items.capacity() > list.cap.saturating_mul(32) {
-        heaps.items.shrink_to(list.cap.saturating_mul(8).max(4096));
+        heaps.items.shrink_to(keep_cap);
+    }
+    if heaps.pending.capacity() > 65_536 && heaps.pending.capacity() > list.cap.saturating_mul(32) {
+        heaps.pending.shrink_to(keep_cap);
     }
     list.heaps = heaps;
     res
@@ -598,35 +616,60 @@ mod tests {
             graph.alive[u] = 1;
         }
         graph.set_extra(&[(0, (1..128).collect()), (83, (50..145).collect())]);
-        for (first, next, reads) in [(11, 11, 50), (11, 31, 50), (11, 101, 10), (61, 61, 10), (11, 241, 240)] {
-            let cap = next.max(reads + 1);
-            for salt in 0..8 {
-                let mut score = |i: u32| match (i * 103 + salt) % 17 {
-                    0 => -0.0,
-                    1 => 0.0,
-                    2 => f32::INFINITY,
-                    j => (j as f32) - 9.0,
-                };
-                let mut a = Scratch::default();
-                a.list.reset(cap);
-                a.visited.begin(n);
-                let mut expected = seed(&graph, &mut a.list, &mut a.visited, &[0], &mut score);
-                expected += walk_with::<_, false>(&graph, &mut a.list, &mut a.visited, &mut score, first, None).0;
-                let tenth = a.list.dist(9);
-                expected += walk_with::<_, false>(&graph, &mut a.list, &mut a.visited, &mut score, next, None).0;
-                let mut b = Scratch::default();
-                b.list.reset(cap);
-                b.visited.begin(n);
-                let record_stage1 = next > first || reads > first;
-                let checks = heap_walk(&graph, 0, &mut b.visited, &mut score, &mut b.list, first, reads, record_stage1, |d| {
-                    if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
-                    next
-                });
-                assert_eq!(checks, Some(expected));
-                assert_eq!(b.list.size, reads.min(a.list.size));
-                for i in 0..b.list.size {
-                    assert_eq!(a.list.id(i), b.list.id(i));
-                    assert_eq!(a.list.dist(i).to_bits(), b.list.dist(i).to_bits());
+        // Test both all-live (`CHECK_ALIVE = false`) and tombstoned (`CHECK_ALIVE = true`) graphs,
+        // including >256-neighbor extra lists, ties, signed zero, and +infinity.
+        for with_tombstones in [false, true] {
+            let mut g = graph.clone();
+            if with_tombstones {
+                for u in (3..n).step_by(5) {
+                    g.alive[u] = 0;
+                }
+            }
+            for (first, next, reads) in [(11, 11, 50), (11, 31, 50), (11, 101, 10), (61, 61, 10), (11, 241, 240)] {
+                let cap = next.max(reads + 1);
+                for salt in 0..8 {
+                    let mut score = |i: u32| match (i * 103 + salt) % 17 {
+                        0 => -0.0,
+                        1 => 0.0,
+                        2 => f32::INFINITY,
+                        j => (j as f32) - 9.0,
+                    };
+                    let mut a = Scratch::default();
+                    a.list.reset(cap);
+                    a.visited.begin(n);
+                    let mut expected = seed(&g, &mut a.list, &mut a.visited, &[0], &mut score);
+                    expected += if with_tombstones {
+                        walk_with::<_, true>(&g, &mut a.list, &mut a.visited, &mut score, first, None).0
+                    } else {
+                        walk_with::<_, false>(&g, &mut a.list, &mut a.visited, &mut score, first, None).0
+                    };
+                    let tenth = a.list.dist(9.min(a.list.size.saturating_sub(1)));
+                    expected += if with_tombstones {
+                        walk_with::<_, true>(&g, &mut a.list, &mut a.visited, &mut score, next, None).0
+                    } else {
+                        walk_with::<_, false>(&g, &mut a.list, &mut a.visited, &mut score, next, None).0
+                    };
+                    let mut b = Scratch::default();
+                    b.list.reset(cap);
+                    b.visited.begin(n);
+                    let record_stage1 = next > first || reads > first;
+                    let checks = if with_tombstones {
+                        heap_walk_with::<_, true>(&g, 0, &mut b.visited, &mut score, &mut b.list, first, reads, record_stage1, |d| {
+                            if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
+                            next
+                        })
+                    } else {
+                        heap_walk_with::<_, false>(&g, 0, &mut b.visited, &mut score, &mut b.list, first, reads, record_stage1, |d| {
+                            if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
+                            next
+                        })
+                    };
+                    assert_eq!(checks, Some(expected));
+                    assert_eq!(b.list.size, reads.min(a.list.size));
+                    for i in 0..b.list.size {
+                        assert_eq!(a.list.id(i), b.list.id(i));
+                        assert_eq!(a.list.dist(i).to_bits(), b.list.dist(i).to_bits());
+                    }
                 }
             }
         }

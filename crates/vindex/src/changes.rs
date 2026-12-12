@@ -96,19 +96,45 @@ pub fn delete_repair(
     checks
 }
 
-/// Remove links that point at dead slots, for the given items.
+/// Remove links that point at dead slots, compacting each row in place to avoid per-node allocations.
 pub fn drop_dead_links(g: &mut Graph, nodes: impl Iterator<Item = usize>) {
+    let slots = g.slots;
     for w in nodes {
-        let keep: Vec<u32> = g.links(w).iter().copied().filter(|&x| g.is_alive(x as usize)).collect();
-        g.set_links(w, &keep);
+        let base = w * slots;
+        let len = g.deg[w] as usize;
+        let mut out = 0usize;
+        for j in 0..len {
+            let x = g.nbrs[base + j];
+            if g.alive[x as usize] != 0 {
+                g.nbrs[base + out] = x;
+                out += 1;
+            }
+        }
+        g.deg[w] = out as u32;
     }
-    // extra links (part 3): a dead item keeps none, and no one keeps one to a dead item
-    if g.has_extra() {
-        let lists: Vec<(u32, Vec<u32>)> = (0..g.capacity())
-            .filter(|&u| g.is_alive(u) && !g.extra_links(u).is_empty())
-            .map(|u| (u as u32, g.extra_links(u).iter().copied().filter(|&x| g.is_alive(x as usize)).collect()))
-            .collect();
-        g.set_extra(&lists);
+    // extra links (part 3): compact in place, preserving original neighbor order
+    if let Some(mut ex) = g.extra.take() {
+        let mut new_flat = Vec::with_capacity(ex.flat.len());
+        for u in 0..ex.n.len() {
+            let k = ex.n[u] as usize;
+            if k == 0 || g.alive[u] == 0 {
+                ex.at[u] = 0;
+                ex.n[u] = 0;
+                continue;
+            }
+            let start = ex.at[u] as usize;
+            let off = new_flat.len() as u32;
+            for &x in &ex.flat[start..start + k] {
+                if g.alive[x as usize] != 0 {
+                    new_flat.push(x);
+                }
+            }
+            let kept = new_flat.len() - off as usize;
+            ex.at[u] = if kept > 0 { off } else { 0 };
+            ex.n[u] = kept as u8;
+        }
+        ex.flat = new_flat;
+        g.extra = Some(ex);
     }
 }
 
@@ -171,9 +197,7 @@ impl Index {
         if let Some(f) = &mut self.flipped {
             Index::flip_into(v, &mut f[ui * d..(ui + 1) * d]);
         }
-        if self.graph.has_extra() {
-            self.graph.extra_n[ui] = 0; // a reused slot does not keep the deleted item's extra links
-        }
+        self.graph.clear_slot_extra(ui); // a reused slot does not keep the deleted item's extra links
         // If every prior item was deleted, re-root the entry point at this newly inserted slot.
         if !self.graph.is_alive(self.start as usize) {
             self.start = u;

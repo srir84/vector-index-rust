@@ -5,8 +5,7 @@
 use std::collections::HashSet;
 use std::fs;
 
-use vindex::audit::SpotChecks;
-use vindex::metric::{dot, normalize};
+use vindex::__internal::{active_snapshot_dir, dot, normalize, parse_target_label, SpotChecks};
 use vindex::{BuildSpaceKind, Effort, Index, Metric, Numbers, Settings, Switch, Tune};
 
 fn random_data(n: usize, d: usize, mut s: u64) -> Vec<f32> {
@@ -320,10 +319,11 @@ fn persist_rejects_corrupted_free_slots() {
 
     let dir = tmp_dir("corrupt-free");
     idx.save(&dir).unwrap();
-    fs::write(dir.join("free.u32"), 999_999u32.to_le_bytes()).unwrap();
+    let snap = active_snapshot_dir(&dir);
+    fs::write(snap.join("free.u32"), 999_999u32.to_le_bytes()).unwrap();
     assert!(Index::load(&dir, Numbers::Ram).is_err(), "load must reject out-of-bounds free slot");
     // Slot 0 is alive after renumbering (entry point)
-    fs::write(dir.join("free.u32"), 0u32.to_le_bytes()).unwrap();
+    fs::write(snap.join("free.u32"), 0u32.to_le_bytes()).unwrap();
     assert!(Index::load(&dir, Numbers::Ram).is_err(), "load must reject live slot in free.u32");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -452,8 +452,8 @@ fn audit_survives_streaming_writes_and_detects_non_k10_target_misses() {
     assert_eq!(rep.estimates[0].questions, 60, "streaming single add must not discard all pending samples");
 
     // Verify parse_target_label handles non-k=10 target labels cleanly.
-    assert_eq!(vindex::audit::parse_target_label("target 0.995 (k=5)"), Some(0.995));
-    assert_eq!(vindex::audit::parse_target_label("target 0.95"), Some(0.95));
+    assert_eq!(parse_target_label("target 0.995 (k=5)"), Some(0.995));
+    assert_eq!(parse_target_label("target 0.95"), Some(0.95));
 
     // Verify single-live-item item_gap does not poison OnceLock with infinity, and list_size=usize::MAX does not overflow.
     let mut tiny = Index::new(d, Metric::Cos, Settings { r: 4, l_build: 8, ..Settings::default() }).unwrap();
@@ -510,26 +510,29 @@ fn security_bounds_reject_unbounded_settings_k_nan_disk_and_symlinks() {
     // 3. Crafted meta.bin with huge l_build rejected on load.
     let dir = tmp_dir("sec-bounds");
     idx.save(&dir).unwrap();
-    let mut meta = fs::read(dir.join("meta.bin")).unwrap();
+    let snap = active_snapshot_dir(&dir);
+    let mut meta = fs::read(snap.join("meta.bin")).unwrap();
     // Header layout: MAGIC(8) + ver(4) + endian(4) + dim(8) + metric(4) + r(8) + l_build(8) -> offset 36..44
     meta[36..44].copy_from_slice(&(1u64 << 40).to_le_bytes());
-    fs::write(dir.join("meta.bin"), &meta).unwrap();
+    fs::write(snap.join("meta.bin"), &meta).unwrap();
     assert!(Index::load(&dir, Numbers::Ram).is_err(), "crafted huge l_build in meta.bin must fail load");
 
     // 4. NaN injected into numbers.f32 rejected on RAM load.
     idx.save(&dir).unwrap();
-    let mut nums = fs::read(dir.join("numbers.f32")).unwrap();
+    let snap = active_snapshot_dir(&dir);
+    let mut nums = fs::read(snap.join("numbers.f32")).unwrap();
     nums[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
-    fs::write(dir.join("numbers.f32"), &nums).unwrap();
+    fs::write(snap.join("numbers.f32"), &nums).unwrap();
     assert!(Index::load(&dir, Numbers::Ram).is_err(), "NaN in numbers.f32 must fail RAM load");
 
     // 5. Symlinked numbers.f32 rejected on both RAM and SSD load (Unix).
     #[cfg(unix)]
     {
         idx.save(&dir).unwrap();
-        let target_copy = dir.join("real_numbers.bin");
-        fs::rename(dir.join("numbers.f32"), &target_copy).unwrap();
-        std::os::unix::fs::symlink(&target_copy, dir.join("numbers.f32")).unwrap();
+        let snap = active_snapshot_dir(&dir);
+        let target_copy = snap.join("real_numbers.bin");
+        fs::rename(snap.join("numbers.f32"), &target_copy).unwrap();
+        std::os::unix::fs::symlink(&target_copy, snap.join("numbers.f32")).unwrap();
         assert!(Index::load(&dir, Numbers::Ram).is_err(), "symlinked numbers.f32 must fail RAM load");
         assert!(Index::load(&dir, Numbers::Ssd).is_err(), "symlinked numbers.f32 must fail SSD load");
     }

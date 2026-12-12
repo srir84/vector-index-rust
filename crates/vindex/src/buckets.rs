@@ -6,6 +6,8 @@
 //! score, from each item's offset to its bucket's centre). They are laid out 32 items to a block, so the chip's
 //! vector table lookup scores 32 items at once from a small table made for each question (ScaNN's trick).
 
+#![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 

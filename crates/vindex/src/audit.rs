@@ -187,16 +187,16 @@ impl SpotChecks {
     pub fn add(&mut self, c: Checked) -> bool {
         // Ignore target-calibrated samples from an older effort table epoch (concurrent audit/relearn race).
         if matches!(c.effort, Effort::Target(_)) && c.table_epoch != self.table_epoch {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
             return false;
         }
         let s = self.sums.entry(label(c.effort, c.k)).or_default();
         let a = c.correct as f64 / c.k.max(1) as f64;
-        s.questions += 1;
+        s.questions = s.questions.saturating_add(1);
         s.sum += a;
         s.sum_sq += a * a;
-        s.answers += c.k as u64;
-        s.correct += c.correct as u64;
+        s.answers = s.answers.saturating_add(c.k as u64);
+        s.correct = s.correct.saturating_add(c.correct as u64);
         self.window.push_back(c);
         if self.window.len() > WINDOW {
             self.window.pop_front();
@@ -211,7 +211,7 @@ impl SpotChecks {
         self.sums.retain(|l, _| !l.starts_with("target "));
         let before = self.pending.len();
         self.pending.retain(|s| !matches!(s.effort, Effort::Target(_)));
-        self.dropped += (before - self.pending.len()) as u64;
+        self.dropped = self.dropped.saturating_add((before - self.pending.len()) as u64);
     }
 
     /// One estimate per kind of search. The margin uses the spread of every question of that kind spot-checked so
@@ -234,11 +234,16 @@ impl SpotChecks {
             .collect()
     }
 
-    /// Whether a target's estimate falls below it by more than its margin. Above target is left alone: it can be
+    /// Whether a `k=10` target's estimate falls below it by more than its margin. Only `k=10` triggers
+    /// automatic relearning because the learned effort table calibrates recall@10; non-10 targets are still
+    /// reported in `estimates()` without causing futile relearn loops. Above target is left alone: it can be
     /// the table's floor (every group already at the smallest list), which learning again cannot lower.
     pub fn target_missed(&self) -> bool {
         self.estimates().iter().any(|e| {
-            let target = parse_target_label(&e.label);
+            if e.label.contains("(k=") {
+                return false;
+            }
+            let target = parse_target_label(&e.label).filter(|t| t.is_finite() && (0.0..=1.0).contains(t));
             matches!((target, e.margin), (Some(t), Some(m)) if t - e.accuracy > m)
         })
     }

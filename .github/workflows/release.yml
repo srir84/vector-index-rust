@@ -64,7 +64,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
-          args: --release -m crates/vindex-py/Cargo.toml -o dist
+          args: --release --locked -m crates/vindex-py/Cargo.toml -o dist
       - uses: astral-sh/setup-uv@v6
       - name: Smoke-test abi3 wheel on Python 3.10 and 3.13
         shell: bash

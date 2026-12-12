@@ -74,35 +74,39 @@
 //! # }
 //! ```
 
+#![deny(unsafe_code)]
 // Index loops are kept where they follow SIMD lane order or index several arrays together, and internal
 // builders take disjoint fields as separate arguments to keep borrows clean.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
-pub mod audit;
+pub(crate) mod audit;
 #[cfg(feature = "research")]
+#[doc(hidden)]
 pub mod buckets;
 pub(crate) mod build;
 pub(crate) mod changes;
-pub mod codes;
+pub(crate) mod codes;
 #[cfg(feature = "research")]
+#[doc(hidden)]
 pub mod debug;
 pub(crate) mod effort;
 pub(crate) mod graph;
-pub mod index;
+pub(crate) mod index;
 pub(crate) mod layout;
-pub mod metric;
-pub mod persist;
+pub(crate) mod metric;
+pub(crate) mod persist;
+pub(crate) mod pod;
 pub(crate) mod prefetch;
-pub mod progress;
+pub(crate) mod progress;
 pub(crate) mod prune;
 pub(crate) mod qlinks;
 pub(crate) mod rng;
 pub(crate) mod score;
 pub(crate) mod search;
 pub(crate) mod store;
-pub mod suggest;
-pub mod tune;
-pub mod usage;
+pub(crate) mod suggest;
+pub(crate) mod tune;
+pub(crate) mod usage;
 
 pub use audit::{Checked, Estimate};
 pub use index::{
@@ -110,8 +114,22 @@ pub use index::{
     SpotReport, Stats, Switch, Tune,
 };
 pub use metric::Metric;
-pub use persist::Numbers;
+pub use persist::{LoadOptions, Numbers};
 pub use progress::{Progress, ProgressNow};
 pub use suggest::Suggestion;
 pub use tune::{Trial, Tuning};
 pub use usage::{Usage, UsageReport};
+
+/// Internal workspace-only exports for Python research helpers, kernel examples, and integration tests.
+/// Not part of the semver-guaranteed public API.
+#[doc(hidden)]
+pub mod __internal {
+    pub use crate::audit::{parse_target_label, SpotChecks};
+    #[cfg(feature = "research")]
+    pub use crate::buckets;
+    pub use crate::codes::{dot_u8, dot_u8_n, Codes, Prepared};
+    #[cfg(feature = "research")]
+    pub use crate::debug;
+    pub use crate::metric::{dot, dot_n, normalize};
+    pub use crate::persist::active_snapshot_dir;
+}

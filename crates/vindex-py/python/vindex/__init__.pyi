@@ -8,6 +8,10 @@ __version__: str
 
 _Metric = Literal["cos", "cosine", "angular", "ip", "dot", "inner_product", "l2", "euclidean"]
 _StorageMode = Literal["ram", "ssd"]
+_Switch = Literal["auto", "on", "off"]
+_BuildSpace = Literal["auto", "same", "flipped"]
+_Tune = Literal["auto", "off"]
+_Repair = Literal["occlude", "prune", "append"]
 
 class Index:
     """Self-tuning embedded vector search index safe to share across Python threads.
@@ -20,8 +24,50 @@ class Index:
         self,
         dim: int,
         metric: _Metric = "cos",
-        **settings: Any,
+        *,
+        r: int = 32,
+        l_build: int = 100,
+        alpha: float = 1.2,
+        degree_slack: float = 1.3,
+        build_space: _BuildSpace = "auto",
+        seed: int = 1,
+        max_batch_frac: float = 0.02,
+        code_bits: Literal[0, 4, 8] = 8,
+        question_bits: Literal[8, 16, 32] = 16,
+        rerank: int = 25,
+        question_links: _Switch = "auto",
+        popular_links: _Switch = "auto",
+        ood_ratio: float = 1.2,
+        q_topk: int = 50,
+        q_links_max: int = 16,
+        q_rounds: int = 2,
+        learned_effort: bool = True,
+        effort_questions: int = 1000,
+        effort_apart: bool = True,
+        n_replace: int = 12,
+        repair: _Repair = "occlude",
+        qlinks_refresh_every: int = 1000,
+        cleanup_batch: int = 1000,
+        spare: float = 0.25,
+        renumber: bool = True,
+        track_usage: bool = True,
+        audit_budget: float = 0.02,
+        relearn_every: int = 500,
+        tune: _Tune = "auto",
+        tune_target: float = 0.95,
+        max_bytes_per_item: int = 0,
+        **extra_settings: Any,
     ) -> None: ...
+
+    def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+    @property
+    def dim(self) -> int: ...
+    @property
+    def metric(self) -> Literal["cos", "ip", "l2"]: ...
+    def has_learned_effort(self) -> bool: ...
+    def settings(self) -> dict[str, Any]: ...
 
     def build(
         self,
@@ -82,6 +128,7 @@ class Index:
         vectors: _StorageMode | None = None,
         *,
         numbers: _StorageMode | None = None,
+        max_memory_bytes: int | None = None,
     ) -> "Index":
         """Load a saved index folder. `vectors="ram"` (default) supports search + mutation; `vectors="ssd"` maps full vectors read-only."""
         ...
@@ -94,6 +141,7 @@ class Index:
         train_queries: NDArray[np.float32] | None = None,
         *,
         train_questions: NDArray[np.float32] | None = None,
+        threads: int | None = None,
     ) -> None: ...
     def effort_table(self, target: float) -> tuple[list[int], list[float]]: ...
     def build_progress(self) -> dict[str, Any]: ...

@@ -1,7 +1,6 @@
 //! The public index: settings, build, search, statistics.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -26,7 +25,14 @@ use crate::usage::{Usage, UsageReport};
 
 /// An error with a plain message.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Error(pub String);
+pub struct Error(pub(crate) String);
+
+impl Error {
+    /// Human-readable error message.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -272,11 +278,29 @@ pub enum Effort {
 }
 
 /// Results of a batch search: k per question (-1 / infinity where fewer were found), and checks per question.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchOut {
     pub k: usize,
     pub ids: Vec<i64>,
     pub dists: Vec<f32>,
     pub checks: Vec<u64>,
+}
+
+impl SearchOut {
+    /// Number of queries in this batch result.
+    pub fn queries(&self) -> usize {
+        self.checks.len()
+    }
+
+    /// Valid `(id, distance)` pairs for query `i`, skipping `-1` padding when fewer than `k` items exist.
+    pub fn hits(&self, i: usize) -> impl Iterator<Item = (u64, f32)> + '_ {
+        let start = i * self.k;
+        let end = start + self.k;
+        self.ids[start..end]
+            .iter()
+            .zip(&self.dists[start..end])
+            .filter_map(|(&id, &d)| (id >= 0).then_some((id as u64, d)))
+    }
 }
 
 /// Facts about the index, for checking.
@@ -313,6 +337,15 @@ pub struct AdaptReport {
     pub effort_questions: usize,
 }
 
+/// Immutable snapshot of a calibrated effort table, its monitor epoch, and the mutation generation
+/// it was calibrated against. Always published and read atomically as one `Arc<Calibrated>`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Calibrated {
+    pub table: Learned,
+    pub epoch: u64,
+    pub generation: u64,
+}
+
 /// The vector index.
 ///
 /// Build once with [`Index::build`] (optionally without training queries), search with [`Index::search`],
@@ -333,8 +366,8 @@ pub struct Index {
     pub(crate) start: u32,
     pub(crate) build_checks: u64,
     pub(crate) change_checks: u64,
-    /// Learned effort table, behind a lock so it can be relearned while searches run.
-    pub(crate) effort: RwLock<Option<Arc<Learned>>>,
+    /// Learned effort snapshot (`table`, `epoch`, `generation`), behind a lock so it can be relearned while searches run.
+    pub(crate) effort: RwLock<Option<Arc<Calibrated>>>,
     /// Training queries kept when query links are active.
     pub(crate) train_q: Option<Vec<f32>>,
     /// Measured out-of-distribution ratio, when the test ran.
@@ -350,10 +383,6 @@ pub struct Index {
     pub(crate) changes: u64,
     /// Monotonic mutation generation (incremented on every add/delete/update) to detect stale audit samples.
     pub(crate) generation: u64,
-    /// Mutation generation at which the current learned effort table was calibrated.
-    pub(crate) effort_gen: AtomicU64,
-    /// Monotonic epoch mirrored from `monitor.spot.table_epoch` for lock-free reads on the search hot path.
-    pub(crate) table_epoch: AtomicU64,
     /// Reusable scratch buffer for single-item mutations (avoids allocating/zeroing O(capacity) per change).
     pub(crate) link_scratch: crate::build::LinkScratch,
     /// Usage counters and spot checks, merged once per search call.
@@ -368,6 +397,11 @@ pub struct Index {
     /// Current build progress, readable concurrently while `build` runs.
     pub(crate) progress: Arc<Progress>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Index>();
+};
 
 /// Bytes kept in memory, by part (DESIGN.md section 10).
 #[derive(Clone, Debug, Default)]
@@ -468,6 +502,9 @@ impl Index {
         if s.q_topk == 0 || s.q_topk > 4096 || s.q_links_max > 255 || s.q_rounds > 16 {
             return err("need q_topk in 1..=4096, q_links_max <= 255 and q_rounds <= 16");
         }
+        if s.effort_questions > 1_000_000 || s.n_replace > 4096 || s.cleanup_batch > 10_000_000 {
+            return err("need effort_questions <= 1000000, n_replace <= 4096 and cleanup_batch <= 10000000");
+        }
         if !s.ood_ratio.is_finite() || s.ood_ratio <= 0.0 {
             return err("ood_ratio must be finite and > 0");
         }
@@ -516,8 +553,6 @@ impl Index {
             pending_free: Vec::new(),
             changes: 0,
             generation: 0,
-            effort_gen: AtomicU64::new(0),
-            table_epoch: AtomicU64::new(0),
             link_scratch: crate::build::LinkScratch::default(),
             monitor: Mutex::new(Monitor::default()),
             item_gap: Mutex::new(None),
@@ -580,7 +615,7 @@ impl Index {
 
     /// Whether a calibrated per-query effort table is available for `Effort::Target(...)`.
     pub fn has_learned_effort(&self) -> bool {
-        self.learned().is_some()
+        self.calibrated().is_some()
     }
 
     /// Read-only list sizes and cut points for a target recall, if a learned effort table exists.
@@ -588,8 +623,8 @@ impl Index {
         if !target.is_finite() || !(0.0..=1.0).contains(&target) {
             return err("target must be a finite number between 0 and 1");
         }
-        match self.learned() {
-            Some(e) => Ok((e.table(target), e.cuts.clone())),
+        match self.calibrated() {
+            Some(c) => Ok((c.table.table(target), c.table.cuts.clone())),
             None => err("this index has no calibrated effort table; call adapt_queries(queries) or pass train_queries at build"),
         }
     }
@@ -699,8 +734,8 @@ impl Index {
                 }
             }
         }
-        // Auto-tune graph degree, slack, and code width on a sample when enabled.
-        if self.s.tune == Tune::Auto {
+        // Auto-tune graph degree, slack, and code width on a sample when enabled and effort learning is on.
+        if self.s.tune == Tune::Auto && self.s.learned_effort {
             self.progress.phase("trying settings on a sample".to_string());
             let progress = self.progress.clone();
             if let Some(t) = train_q.and_then(|tq| crate::tune::pick(&self.s, self.metric, d, x, tq, &progress)) {
@@ -826,17 +861,11 @@ impl Index {
     fn choose_popular_links(&mut self, qs: &[f32], tenth: &[f32], timing_q: &[f32], timing_tenth: &[f32]) {
         let target = self.s.tune_target;
         let p_on = crate::tune::plan(self, timing_q, timing_tenth, target);
-        let on_table = self.learned();
-        let take = |g: &mut Graph| (std::mem::take(&mut g.extra_at), std::mem::take(&mut g.extra_n), std::mem::take(&mut g.extra));
-        let mut ex = take(&mut self.graph);
+        let on_table = self.calibrated();
+        let mut ex = self.graph.extra.take();
         self.set_learned(Some(self.learn_from(qs, tenth)));
-        let off_table = self.learned();
+        let off_table = self.calibrated();
         let p_off = crate::tune::plan(self, timing_q, timing_tenth, target);
-        let swap = |g: &mut Graph, ex: &mut (Vec<u32>, Vec<u8>, Vec<u32>)| {
-            std::mem::swap(&mut g.extra_at, &mut ex.0);
-            std::mem::swap(&mut g.extra_n, &mut ex.1);
-            std::mem::swap(&mut g.extra, &mut ex.2);
-        };
         let (mut t_on, mut t_off) = (f64::INFINITY, f64::INFINITY);
         for rounds in [crate::tune::ROUNDS, crate::tune::MORE_ROUNDS] {
             for _ in 0..rounds {
@@ -844,11 +873,11 @@ impl Index {
                     t_off = t_off.min(crate::tune::time_plan(self, timing_q, &p));
                 }
                 if let Some(p) = p_on {
-                    swap(&mut self.graph, &mut ex);
-                    self.put_learned(on_table.clone());
+                    std::mem::swap(&mut self.graph.extra, &mut ex);
+                    self.put_calibrated(on_table.clone());
                     t_on = t_on.min(crate::tune::time_plan(self, timing_q, &p));
-                    swap(&mut self.graph, &mut ex);
-                    self.put_learned(off_table.clone());
+                    std::mem::swap(&mut self.graph.extra, &mut ex);
+                    self.put_calibrated(off_table.clone());
                 }
             }
             if !crate::tune::close(t_off / (crate::tune::CLEAR_WIN * t_on)) {
@@ -857,8 +886,8 @@ impl Index {
         }
         let keep = t_on.is_finite() && (!t_off.is_finite() || t_off > crate::tune::CLEAR_WIN * t_on);
         if keep {
-            swap(&mut self.graph, &mut ex);
-            self.put_learned(on_table);
+            std::mem::swap(&mut self.graph.extra, &mut ex);
+            self.put_calibrated(on_table);
         }
         self.s.popular_links = if keep { Switch::On } else { Switch::Off };
         if let Some(t) = self.tuning.as_mut() {
@@ -887,15 +916,15 @@ impl Index {
         let d = self.dim;
         let target = self.s.tune_target;
         let Some(p8) = crate::tune::plan(self, timing_q, timing_tenth, target) else { return };
-        let mut other = (self.codes.take(), self.learned());
+        let mut other = (self.codes.take(), self.calibrated());
         self.s.code_bits = 4;
         self.make_codes();
         self.set_learned(Some(self.learn_from(qs, tenth)));
         let p4 = crate::tune::plan(self, timing_q, timing_tenth, target);
-        let swap = |idx: &mut Index, other: &mut (Option<Codes>, Option<Arc<Learned>>)| {
+        let swap = |idx: &mut Index, other: &mut (Option<Codes>, Option<Arc<Calibrated>>)| {
             std::mem::swap(&mut idx.codes, &mut other.0);
-            let e = idx.learned();
-            *idx.effort.write().unwrap_or_else(|e| e.into_inner()) = other.1.take();
+            let e = idx.calibrated();
+            idx.put_calibrated(other.1.take());
             other.1 = e;
         };
         let (mut t4, mut t8) = (f64::INFINITY, f64::INFINITY);
@@ -951,12 +980,16 @@ impl Index {
         }
         counts.sort_by_key(|&c| (c.abs_diff(start), std::cmp::Reverse(c))); // plainest first: the count in use
         // each count with its table and where it reaches the target; the count in use keeps its own table
-        let start_table = self.learned();
-        let mut cands: Vec<(usize, Option<Arc<Learned>>, Option<crate::tune::Plan>)> = Vec::new();
+        let start_table = self.calibrated();
+        let mut cands: Vec<(usize, Option<Arc<Calibrated>>, Option<crate::tune::Plan>)> = Vec::new();
         for &c in &counts {
             self.s.rerank = c;
-            let table = if c == start { start_table.clone() } else { Some(Arc::new(self.learn_from(qs, tenth))) };
-            self.put_learned(table.clone());
+            let table = if c == start {
+                start_table.clone()
+            } else {
+                Some(Arc::new(Calibrated { table: self.learn_from(qs, tenth), epoch: 0, generation: self.generation }))
+            };
+            self.put_calibrated(table.clone());
             let p = crate::tune::plan(self, timing_q, timing_tenth, target);
             cands.push((c, table, p));
         }
@@ -968,7 +1001,7 @@ impl Index {
                     let (c, table, p) = &cands[i];
                     if let Some(p) = p {
                         self.s.rerank = *c;
-                        self.put_learned(table.clone());
+                        self.put_calibrated(table.clone());
                         best[i] = best[i].min(crate::tune::time_plan(self, timing_q, p));
                     }
                 }
@@ -984,7 +1017,7 @@ impl Index {
         let fastest = best.iter().copied().fold(f64::INFINITY, f64::min);
         let pick = (0..cands.len()).find(|&i| best[i] <= crate::tune::TIE * fastest).unwrap_or(0);
         self.s.rerank = cands[pick].0;
-        self.put_learned(cands[pick].1.clone());
+        self.put_calibrated(cands[pick].1.clone());
         if let Some(t) = self.tuning.as_mut() {
             for ((c, _, p), sec) in cands.iter().zip(&best) {
                 t.trials.push(crate::tune::Trial {
@@ -1004,8 +1037,8 @@ impl Index {
         }
     }
 
-    /// Put this table in use (it may be shared with a table kept elsewhere).
-    fn put_learned(&self, l: Option<Arc<Learned>>) {
+    /// Swap in a pre-built calibration snapshot during build-time tuning (no monitor epoch bump).
+    fn put_calibrated(&self, l: Option<Arc<Calibrated>>) {
         *self.effort.write().unwrap_or_else(|e| e.into_inner()) = l;
     }
 
@@ -1091,7 +1124,7 @@ impl Index {
             ood_ratio: self.ood_ratio,
             question_links: self.train_q.is_some(),
             question_link_items: self.question_link_items,
-            popular_items: self.graph.extra_n.iter().filter(|&&k| k > 0).count(),
+            popular_items: self.graph.popular_item_count(),
             effort_questions: effort_used,
         })
     }
@@ -1155,12 +1188,7 @@ impl Index {
     /// Resident bytes kept in memory, by part, plus the full-vector file bytes mapped from SSD when in SSD mode.
     pub fn memory(&self) -> Memory {
         let n = self.n_used;
-        let extra = if self.graph.has_extra() {
-            self.graph.extra_at.len() * 4 + self.graph.extra_n.len() + self.graph.extra.len() * 4
-        } else {
-            0
-        };
-        let links = self.graph.nbrs.len() * 4 + self.graph.deg.len() * 4 + extra;
+        let links = self.graph.nbrs.len() * 4 + self.graph.deg.len() * 4 + self.graph.extra_bytes();
         let (store_ram, ssd) = match &self.store {
             Store::Ram { data, .. } => (data.len() * 4, 0),
             Store::Mapped { dim, rows, .. } => (0, dim * rows * 4),
@@ -1192,16 +1220,19 @@ impl Index {
             .collect()
     }
 
-    /// The effort table in use, if any.
-    pub(crate) fn learned(&self) -> Option<Arc<Learned>> {
+    /// The calibrated effort snapshot in use, if any.
+    pub(crate) fn calibrated(&self) -> Option<Arc<Calibrated>> {
         self.effort.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Set the effort table during build or load (without touching monitor epoch).
     pub(crate) fn set_learned(&self, l: Option<Learned>) {
-        if l.is_some() {
-            self.effort_gen.store(self.generation, Ordering::Relaxed);
-        }
-        *self.effort.write().unwrap_or_else(|e| e.into_inner()) = l.map(Arc::new);
+        self.set_learned_at(l, 0, self.generation);
+    }
+
+    pub(crate) fn set_learned_at(&self, l: Option<Learned>, epoch: u64, generation: u64) {
+        *self.effort.write().unwrap_or_else(|e| e.into_inner()) =
+            l.map(|table| Arc::new(Calibrated { table, epoch, generation }));
     }
 
     /// Learn the effort table from the first `effort_questions` training questions (DESIGN.md section 5).
@@ -1231,7 +1262,7 @@ impl Index {
     /// distances if any checked question predates the current mutation generation so stale ground truth never
     /// corrupts calibration. Needs `RELEARN_MIN` of them; returns how many were used.
     pub fn relearn_effort(&self) -> Option<usize> {
-        self.learned()?;
+        self.calibrated()?;
         if self.slot_of.is_empty() {
             return None;
         }
@@ -1368,7 +1399,8 @@ impl Index {
             }
         };
         let mut z = 0.0;
-        if self.slot_of.len() == self.n_used {
+        let all_live = self.slot_of.len() == self.n_used;
+        if (self.start as usize) < self.graph.capacity() && self.graph.is_alive(self.start as usize) {
             let record_stage1 = matches!(plan, Plan::Learned { .. }) || reads > first;
             let grow = |kth: f32| {
                 if matches!(plan, Plan::Learned { .. }) {
@@ -1376,7 +1408,12 @@ impl Index {
                 }
                 stage_limit(z)
             };
-            if let Some(checks) = crate::search::heap_walk(&self.graph, self.start, visited, sc, list, first, reads, record_stage1, grow) {
+            let res = if all_live {
+                crate::search::heap_walk_with::<S, false>(&self.graph, self.start, visited, sc, list, first, reads, record_stage1, grow)
+            } else {
+                crate::search::heap_walk_with::<S, true>(&self.graph, self.start, visited, sc, list, first, reads, record_stage1, grow)
+            };
+            if let Some(checks) = res {
                 return (checks, z);
             }
             list.reset(cap);
@@ -1580,25 +1617,25 @@ impl Index {
         if self.n_used == 0 {
             return err("the index is empty; build it first");
         }
-        let table_epoch = self.table_epoch.load(Ordering::Acquire);
-        let learned = self.learned();
-        let (table, lmax) = match effort {
-            Effort::List(_) => ([L1; effort::N_BINS], 0),
+        // Fixed-list searches skip the effort lock entirely; target searches read `{table, epoch}` atomically.
+        let (calib, table, lmax, table_epoch) = match effort {
+            Effort::List(_) => (None, [L1; effort::N_BINS], 0, 0u64),
             Effort::Target(t) => {
                 if !t.is_finite() || !(0.0..=1.0).contains(&t) {
                     return err("target must be a finite number between 0 and 1");
                 }
-                match &learned {
-                    Some(le) => {
-                        let tab = le.table_array(t);
+                match self.calibrated() {
+                    Some(c) => {
+                        let tab = c.table.table_array(t);
                         let lmax = tab.iter().copied().max().unwrap_or(L1).max(L1);
-                        (tab, lmax)
+                        let ep = c.epoch;
+                        (Some(c), tab, lmax, ep)
                     }
                     None => return err("this index has no learned effort; search with list_size=..."),
                 }
             }
         };
-        let cuts: &[f32] = learned.as_ref().map(|e| e.cuts.as_slice()).unwrap_or(&[]);
+        let cuts: &[f32] = calib.as_ref().map(|c| c.table.cuts.as_slice()).unwrap_or(&[]);
         let nq = q.len() / d;
         let out_len = nq.checked_mul(k).ok_or_else(|| Error("nq * k overflows output size".into()))?;
         let mut ids = Vec::new();
@@ -1751,9 +1788,9 @@ impl Index {
     /// matching `save()`'s lock order (`monitor` -> `effort`) so concurrent saves never tear table vs sums/epoch.
     pub(crate) fn publish_learned(&self, l: Option<Learned>) {
         let mut m = self.monitor();
-        self.set_learned(l);
         m.spot.bump_table_epoch();
-        self.table_epoch.store(m.spot.table_epoch, Ordering::Release);
+        let epoch = m.spot.table_epoch;
+        self.set_learned_at(l, epoch, self.generation);
     }
 
     /// Start the usage counters and the spot checks' counts again from zero (the checked questions are kept).
@@ -1761,14 +1798,6 @@ impl Index {
         let mut m = self.monitor();
         m.usage = Usage::default();
         m.spot.reset();
-    }
-
-    /// Put back saved counters (used when loading).
-    pub(crate) fn set_monitor(&mut self, usage: Usage, spot: SpotChecks) {
-        self.table_epoch.store(spot.table_epoch, Ordering::Release);
-        let m = self.monitor.get_mut().unwrap_or_else(|e| e.into_inner());
-        m.usage = usage;
-        m.spot = spot;
     }
 
     /// Find the true answers of the questions the spot checks kept, by checking every item with the full
@@ -1782,25 +1811,28 @@ impl Index {
         pending.retain(|s| self.generation.saturating_sub(s.generation) <= max_drift);
         let stale = before - pending.len();
         if stale > 0 {
-            self.monitor().spot.dropped += stale as u64;
+            let mut m = self.monitor();
+            m.spot.dropped = m.spot.dropped.saturating_add(stale as u64);
         }
         if !pending.is_empty() {
             // items in memory order, so the reads stream; 8 questions share each pass over the items
             let alive: Vec<u32> = (0..self.n_used as u32).filter(|&u| self.graph.is_alive(u as usize)).collect();
             if alive.is_empty() {
-                self.monitor().spot.dropped += pending.len() as u64;
+                let mut m = self.monitor();
+                m.spot.dropped = m.spot.dropped.saturating_add(pending.len() as u64);
+                drop(m);
                 return self.spot_report();
             }
             let done: Vec<Checked> = pending.par_chunks(8).flat_map_iter(|b| self.check_block(b, &alive)).collect();
             let mut m = self.monitor();
-            m.spot.checks += (done.len() * alive.len()) as u64;
+            m.spot.checks = m.spot.checks.saturating_add((done.len() * alive.len()) as u64);
             let mut accepted = 0u64;
             for c in done {
                 if m.spot.add(c) {
                     accepted += 1;
                 }
             }
-            m.spot.since_learn += accepted;
+            m.spot.since_learn = m.spot.since_learn.saturating_add(accepted);
             let due = self.s.relearn_every > 0 && m.spot.since_learn >= self.s.relearn_every && m.spot.target_missed();
             drop(m);
             if due {
@@ -1972,8 +2004,77 @@ impl Index {
             ood_ratio: self.ood_ratio,
             question_links: self.train_q.is_some(),
             question_link_items: self.question_link_items,
-            popular_items: self.graph.extra_n.iter().filter(|&&k| k > 0).count(),
-            extra_links: self.graph.extra_n.iter().map(|&k| k as usize).sum(),
+            popular_items: self.graph.popular_item_count(),
+            extra_links: self.graph.extra_link_count(),
+        }
+    }
+
+    /// Exhaustive structural invariant check for unit and state-machine tests.
+    #[cfg(test)]
+    pub(crate) fn check_invariants(&self) {
+        let cap = self.graph.capacity();
+        assert!(self.n_used <= cap, "n_used {} > capacity {}", self.n_used, cap);
+        assert_eq!(self.ext.len(), cap, "ext len mismatch");
+        if let Store::Ram { data, dim } = &self.store {
+            assert_eq!(*dim, self.dim);
+            assert_eq!(data.len(), cap * self.dim, "ram store len mismatch");
+        }
+        if let Some(f) = &self.flipped {
+            assert_eq!(f.len(), cap * self.dim, "flipped len mismatch");
+        }
+        if let Some(c) = &self.codes {
+            assert_eq!(c.data.len(), cap * c.row_bytes(), "codes len mismatch");
+        }
+        if let Some(ex) = &self.graph.extra {
+            assert_eq!(ex.at.len(), cap);
+            assert_eq!(ex.n.len(), cap);
+        }
+        // Bijection: slot_of <-> ext <-> graph.alive
+        let mut alive_count = 0usize;
+        for u in 0..self.n_used {
+            if self.graph.is_alive(u) {
+                alive_count += 1;
+                let id = self.ext[u];
+                assert_ne!(id, NO_ID, "live slot {u} has NO_ID");
+                assert_eq!(self.slot_of.get(&id), Some(&(u as u32)), "slot_of mismatch for id {id}");
+                for &v in self.graph.links(u) {
+                    assert!((v as usize) < self.n_used, "base edge {u}->{v} out of range {}", self.n_used);
+                }
+                for &v in self.graph.extra_links(u) {
+                    assert!((v as usize) < self.n_used, "extra edge {u}->{v} out of range {}", self.n_used);
+                }
+            } else {
+                assert_eq!(self.ext[u], NO_ID, "dead slot {u} retains id {}", self.ext[u]);
+            }
+        }
+        assert_eq!(alive_count, self.slot_of.len(), "alive count vs slot_of len mismatch");
+        if alive_count > 0 {
+            assert!((self.start as usize) < self.n_used && self.graph.is_alive(self.start as usize), "start {} is dead", self.start);
+        }
+        // Free / pending_free disjointness and cleanliness
+        let mut seen_dead = vec![false; self.n_used];
+        let mut ready_set = vec![false; self.n_used];
+        for &u in &self.free {
+            let ui = u as usize;
+            assert!(ui < self.n_used && !self.graph.is_alive(ui), "ready free slot {u} invalid or alive");
+            assert!(!std::mem::replace(&mut seen_dead[ui], true), "duplicate free slot {u}");
+            ready_set[ui] = true;
+        }
+        for &u in &self.pending_free {
+            let ui = u as usize;
+            assert!(ui < self.n_used && !self.graph.is_alive(ui), "pending_free slot {u} invalid or alive");
+            assert!(!std::mem::replace(&mut seen_dead[ui], true), "duplicate pending_free slot {u}");
+        }
+        // Ready free slots must have ZERO live inbound base or extra links
+        for u in 0..self.n_used {
+            if self.graph.is_alive(u) {
+                for &v in self.graph.links(u) {
+                    assert!(!ready_set[v as usize], "live slot {u} still links to ready free slot {v}");
+                }
+                for &v in self.graph.extra_links(u) {
+                    assert!(!ready_set[v as usize], "live slot {u} still extra-links to ready free slot {v}");
+                }
+            }
         }
     }
 }
@@ -2147,17 +2248,17 @@ mod tests {
             a.build(&x, &(0..4000u64).collect::<Vec<_>>(), Some(&tq)).unwrap();
             a
         };
-        let before = a.learned().unwrap();
+        let before = a.calibrated().unwrap().table.clone();
         // too few checked questions: nothing changes
         a.search(&data(100, d, 9), 10, Effort::Target(0.95)).unwrap();
         a.audit();
         assert_eq!(a.relearn_effort(), None);
-        assert_eq!(a.learned().unwrap(), before);
+        assert_eq!(a.calibrated().unwrap().table, before);
         // enough: the table is learned from them, and the target's counts start again
         a.search(&data(500, d, 10), 10, Effort::Target(0.95)).unwrap();
         a.audit();
         assert_eq!(a.relearn_effort(), Some(600));
-        let after = a.learned().unwrap();
+        let after = a.calibrated().unwrap().table.clone();
         assert_eq!(after.questions, 600);
         assert_ne!(after.cuts, before.cuts);
         assert!(a.spot_report().estimates.iter().all(|e| !e.label.starts_with("target")));
@@ -2175,7 +2276,7 @@ mod tests {
             a.build(&x, &(0..3000u64).collect::<Vec<_>>(), Some(&tq)).unwrap();
             // the links keep the questions after the table's 300 when apart, all 1,000 otherwise
             assert_eq!(a.train_q.as_ref().unwrap().len() / d, if apart { 700 } else { 1000 });
-            tables.push(a.learned().unwrap().questions);
+            tables.push(a.calibrated().unwrap().table.questions);
         }
         assert_eq!(tables, vec![300, 300]);
     }
@@ -2239,5 +2340,176 @@ mod tests {
         }
         let u = on.slot_of[&1_000_000] as usize;
         assert!(on.graph.extra_links(u).is_empty());
+    }
+
+    #[test]
+    fn sq8_f32_l2_overflow_public_search_returns_exact_winner() {
+        let scale = 2.0f32.powi(58);
+        let base = [0.0f32, 127.0 * scale, 255.0 * scale];
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for perm in perms {
+            let x: Vec<f32> = perm.iter().map(|&i| base[i]).collect();
+            let ids: Vec<u64> = perm.iter().map(|&i| i as u64).collect();
+            let s = Settings {
+                r: 2,
+                l_build: 10,
+                code_bits: 8,
+                question_bits: 32,
+                rerank: 1,
+                learned_effort: false,
+                tune: Tune::Off,
+                ..Settings::default()
+            };
+            let mut idx = Index::new(1, Metric::L2, s).unwrap();
+            idx.build(&x, &ids, None).unwrap();
+            let out = idx.search(&[127.0 * scale], 1, Effort::List(10)).unwrap();
+            assert_eq!(out.ids, vec![1], "wrong winner for perm {perm:?}: {out:?}");
+            assert_eq!(out.dists[0], 0.0, "wrong distance for perm {perm:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn non_k10_target_miss_does_not_trigger_k10_auto_relearn() {
+        let mut s = SpotChecks::default();
+        for _ in 0..20 {
+            s.add(Checked {
+                q: vec![0.0],
+                effort: Effort::Target(0.95),
+                k: 25,
+                correct: 0,
+                kth: 1.0,
+                tenth: 1.0,
+                generation: 0,
+                table_epoch: 0,
+            });
+        }
+        assert!(!s.target_missed(), "k!=10 target miss must not trigger k=10 auto-relearn");
+    }
+
+    #[test]
+    fn randomized_state_machine_preserves_invariants_across_mutations_and_persistence() {
+        let d = 8;
+        let dir = std::env::temp_dir().join(format!("vindex-sm-{}", std::process::id()));
+        for (seed, metric, code_bits, repair) in [
+            (101u64, Metric::Cos, 8u8, Repair::Occlude),
+            (202u64, Metric::L2, 4u8, Repair::Prune),
+            (303u64, Metric::Ip, 0u8, Repair::Append),
+        ] {
+            let mut rng = Rng::new(seed);
+            let rand_vec = |rng: &mut Rng| -> Vec<f32> {
+                (0..d).map(|_| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).collect()
+            };
+            let n0 = 80;
+            let mut x0 = Vec::with_capacity(n0 * d);
+            let mut live: HashMap<u64, Vec<f32>> = HashMap::new();
+            for i in 0..n0 as u64 {
+                let v = rand_vec(&mut rng);
+                x0.extend_from_slice(&v);
+                live.insert(i, v);
+            }
+            let tq: Vec<f32> = (0..60).flat_map(|_| rand_vec(&mut rng)).collect();
+            let s = Settings {
+                r: 6,
+                l_build: 16,
+                code_bits,
+                question_bits: 16,
+                repair,
+                cleanup_batch: 7,
+                effort_questions: 50,
+                audit_budget: 0.5,
+                relearn_every: 0,
+                tune: Tune::Off,
+                ..Settings::default()
+            };
+            let mut idx = Index::new(d, metric, s).unwrap();
+            idx.build_auto_ids(&x0, Some(&tq)).unwrap();
+            idx.check_invariants();
+            let mut next_id = n0 as u64;
+
+            for step in 0..90 {
+                let op = rng.below(10);
+                match op {
+                    0..=2 => {
+                        let v = rand_vec(&mut rng);
+                        idx.add(next_id, &v).unwrap();
+                        live.insert(next_id, v);
+                        next_id += 1;
+                    }
+                    3..=4 => {
+                        if !live.is_empty() {
+                            let keys: Vec<u64> = live.keys().copied().collect();
+                            let pick = keys[rng.below(keys.len() as u64) as usize];
+                            idx.delete(pick).unwrap();
+                            live.remove(&pick);
+                        }
+                    }
+                    5 => {
+                        if !live.is_empty() {
+                            let keys: Vec<u64> = live.keys().copied().collect();
+                            let pick = keys[rng.below(keys.len() as u64) as usize];
+                            let v = rand_vec(&mut rng);
+                            idx.update(pick, &v).unwrap();
+                            live.insert(pick, v);
+                        }
+                    }
+                    6 => {
+                        let q = rand_vec(&mut rng);
+                        let k = [1, 5, 10, 20][rng.below(4) as usize];
+                        let eff = if rng.below(2) == 0 && idx.has_learned_effort() {
+                            Effort::Target(0.95)
+                        } else {
+                            Effort::List(24)
+                        };
+                        let out = idx.search(&q, k, eff).unwrap();
+                        assert_eq!(out.queries(), 1);
+                        let hits: Vec<(u64, f32)> = out.hits(0).collect();
+                        let mut uniq = std::collections::HashSet::new();
+                        for &(id, dist) in &hits {
+                            assert!(live.contains_key(&id), "returned dead/unknown id {id} at step {step}");
+                            assert!(uniq.insert(id), "duplicate id {id} at step {step}");
+                            assert!(dist.is_finite());
+                        }
+                        assert!(hits.windows(2).all(|w| w[0].1 <= w[1].1 + 1e-6), "unsorted hits at step {step}");
+                    }
+                    7 => {
+                        let _ = idx.audit();
+                        let _ = idx.relearn_effort();
+                        let _ = idx.diagnostics();
+                    }
+                    8 => {
+                        let q_batch: Vec<f32> = (0..30).flat_map(|_| rand_vec(&mut rng)).collect();
+                        let _ = idx.adapt_queries(&q_batch).unwrap();
+                    }
+                    _ => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        idx.save(&dir).unwrap();
+                        let reloaded = Index::load(&dir, crate::persist::Numbers::Ram).unwrap();
+                        reloaded.check_invariants();
+                        let q = rand_vec(&mut rng);
+                        let a = idx.search(&q, 5, Effort::List(24)).unwrap();
+                        let b = reloaded.search(&q, 5, Effort::List(24)).unwrap();
+                        assert_eq!(a.ids, b.ids, "save/load ids diverged at step {step}");
+                        let ssd = Index::load(&dir, crate::persist::Numbers::Ssd).unwrap();
+                        let c = ssd.search(&q, 5, Effort::List(24)).unwrap();
+                        assert_eq!(a.ids, c.ids, "ssd ids diverged at step {step}");
+                        idx = reloaded;
+                    }
+                }
+                idx.check_invariants();
+            }
+            // Delete every remaining live item, verify search + re-add recovery.
+            for id in live.keys().copied().collect::<Vec<_>>() {
+                idx.delete(id).unwrap();
+            }
+            idx.check_invariants();
+            let empty_out = idx.search(&rand_vec(&mut rng), 5, Effort::List(10)).unwrap();
+            assert_eq!(empty_out.hits(0).count(), 0);
+            let revived = rand_vec(&mut rng);
+            idx.add(next_id, &revived).unwrap();
+            idx.check_invariants();
+            let back = idx.search(&revived, 1, Effort::List(10)).unwrap();
+            assert_eq!(back.ids, vec![next_id as i64]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

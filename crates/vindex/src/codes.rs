@@ -4,6 +4,8 @@
 //! reuse them (values outside the range are clipped). A search walks on these copies and
 //! re-checks its best candidates with the full numbers.
 
+#![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
+
 use crate::metric::Metric;
 
 /// Per-position scale of the copies, plus the copies themselves (one row of `dim` bytes per slot).
@@ -231,6 +233,9 @@ impl Codes {
         if self.qbits == 32 {
             out.scale = 1.0;
             out.scale_f32 = 1.0;
+            if top * 255.0 * self.dim.max(1) as f64 > (f32::MAX as f64) * 0.5 {
+                out.use_f64 = true;
+            }
             return;
         }
         // Integer query quantization: keep worst-case `dim`-element dot sum strictly inside `i32`.
@@ -331,13 +336,22 @@ impl Codes {
     /// High-precision `f64` sums used for `L2` (norm cancellation) and extreme-scale `Cos`/`Ip`.
     #[inline]
     fn sums_f64<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f64; N] {
+        let f32_or_f64 = |rows: [&[u8]; N]| -> [f64; N] {
+            let mut out = dot_u8_n(&p.a, rows).map(|v| v as f64);
+            for r in 0..N {
+                if !out[r].is_finite() {
+                    out[r] = dot_u8_f64_cold(&p.a64, rows[r]);
+                }
+            }
+            out
+        };
         if p.fallback_f32 {
-            return dot_u8_n(&p.a, rows).map(|v| v as f64);
+            return f32_or_f64(rows);
         }
         match self.qbits {
             16 => self.integer_dots(p, rows).map(|v| p.scale * v as f64),
             8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale * (v as i64 + 128i64 * p.a8_sum) as f64),
-            _ => dot_u8_n(&p.a, rows).map(|v| v as f64),
+            _ => f32_or_f64(rows),
         }
     }
 
@@ -511,6 +525,12 @@ unsafe fn byte_dot_blocks<const N: usize, const FOUR: bool, const BLOCKS: usize,
         }
         value
     })
+}
+
+/// Overflow-safe `f64` code dot fallback used only when `dot_u8_n` overflows `f32` to `±inf` or `NaN`.
+#[cold]
+fn dot_u8_f64_cold(a64: &[f64], row: &[u8]) -> f64 {
+    a64.iter().zip(row).map(|(&w, &c)| w * c as f64).sum()
 }
 
 /// Dot product of a prepared question with one copy (see `dot_u8_n`).
@@ -1280,5 +1300,97 @@ mod tests {
         let mut c = Codes::train(r.iter().map(|v| v.as_slice()), 2, Metric::Ip, 3);
         c.set(2, &[5.0, -5.0]);
         assert_eq!(c.row(2), &[255, 0]);
+    }
+
+    #[test]
+    fn sq8_f32_l2_overflow_returns_exact_winner() {
+        let scale = 2.0f32.powi(58);
+        let pts = [0.0f32, 127.0 * scale, 255.0 * scale];
+        let mut c = Codes::train(pts.iter().map(std::slice::from_ref), 1, Metric::L2, 3);
+        c.qbits = 32;
+        for (i, &v) in pts.iter().enumerate() {
+            c.set(i, &[v]);
+        }
+        let q = [127.0 * scale];
+        let mut p = Prepared::default();
+        c.prepare(&q, &mut p);
+        let d0 = c.distance(&p, 0);
+        let d1 = c.distance(&p, 1);
+        let d2 = c.distance(&p, 2);
+        let batch = c.distance_n(&p, [0, 1, 2]);
+        assert_eq!([d0.to_bits(), d1.to_bits(), d2.to_bits()], batch.map(f32::to_bits));
+        assert_eq!(d1, 0.0, "exact self-match must have distance 0, got {d1}");
+        assert!(d0 > 0.0 && d2 > 0.0, "non-matching huge rows must remain strictly > 0: d0={d0}, d2={d2}");
+    }
+
+    #[test]
+    fn direct_simd_backends_match_scalar_oracle() {
+        let mut r = crate::rng::Rng::new(77);
+        for n in [0usize, 1, 5, 15, 16, 17, 31, 32, 63, 64, 128, 255] {
+            let af: Vec<f32> = (0..n).map(|_| (r.next_u64() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+            let a16: Vec<i16> = (0..n).map(|_| (r.below(65) as i16) - 32).collect();
+            let a8: Vec<i8> = (0..n).map(|_| (r.below(65) as i8) - 32).collect();
+            let cs: Vec<Vec<u8>> = (0..4).map(|_| (0..n).map(|_| r.below(256) as u8).collect()).collect();
+            let refs = [&cs[0][..], &cs[1][..], &cs[2][..], &cs[3][..]];
+            let want16: [i32; 4] = std::array::from_fn(|j| {
+                a16.iter().zip(&cs[j]).map(|(&x, &y)| x as i64 * y as i64).sum::<i64>() as i32
+            });
+            let want8: [i32; 4] = std::array::from_fn(|j| {
+                a8.iter().zip(&cs[j]).map(|(&x, &y)| x as i64 * (y as i64 - 128)).sum::<i64>() as i32
+            });
+            assert_eq!(dot_u8_i16_n(&a16, refs), want16, "dot_u8_i16_n n={n}");
+            assert_eq!(dot_u8_i8_n(&a8, refs), want8, "dot_u8_i8_n n={n}");
+
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    // SAFETY: dotprod checked above; slice lengths equal `n`.
+                    let got8 = unsafe { aarch64_dotprod_dot_u8_i8_n(&a8, refs, n / LANES) };
+                    assert_eq!(got8, want8, "aarch64_dotprod_dot_u8_i8_n n={n}");
+                }
+                if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+                    // SAFETY: i8mm + dotprod checked above; slice lengths equal `n`.
+                    let got16 = unsafe { byte_dot_i16::<4, false>(&a16, refs) };
+                    assert_eq!(got16, want16, "byte_dot_i16 n={n}");
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let blocks = n / LANES;
+                let want_f: [f32; 4] = std::array::from_fn(|j| {
+                    let mut s = portable_u8_blocks(&af, &cs[j], blocks);
+                    for i in blocks * LANES..n {
+                        s = (cs[j][i] as f32).mul_add(af[i], s);
+                    }
+                    s
+                });
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    // SAFETY: avx2 + fma checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx2_fma_dot_u8_n(&af, refs, blocks) }.map(f32::to_bits), want_f.map(f32::to_bits));
+                    // SAFETY: avx2 checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx2_dot_u8_i16_n(&a16, refs, blocks) }, want16);
+                    // SAFETY: avx2 checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx2_dot_u8_i8_n(&a8, refs, blocks) }, want8);
+                }
+                if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
+                    // SAFETY: avx512f + fma checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx512f_dot_u8_n(&af, refs, blocks) }.map(f32::to_bits), want_f.map(f32::to_bits));
+                }
+                if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+                    // SAFETY: avx512f + avx512bw checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx512bw_dot_u8_i16_n(&a16, refs) }, want16);
+                }
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vnni")
+                {
+                    // SAFETY: avx512f + bw + vnni checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx512vnni_dot_u8_i16_n(&a16, refs) }, want16);
+                    // SAFETY: avx512f + bw + vnni checked above; slice lengths equal `n`.
+                    assert_eq!(unsafe { avx512vnni_dot_u8_i8_n(&a8, refs) }, want8);
+                }
+            }
+            let _ = &af;
+        }
     }
 }
