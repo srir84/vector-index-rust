@@ -726,26 +726,68 @@ impl PyIndex {
         Ok(self.read()?.has_learned_effort())
     }
 
-    /// Active settings as a dictionary.
+    /// Active settings as a dictionary (all fields of `vindex::Settings`).
     fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        use ::vindex::{BuildSpaceKind, Repair, Switch, Tune};
         let g = self.read()?;
         let s = g.settings();
+        let sw = |v: Switch| match v {
+            Switch::Auto => "auto",
+            Switch::On => "on",
+            Switch::Off => "off",
+        };
         let d = PyDict::new(py);
         d.set_item("r", s.r)?;
         d.set_item("l_build", s.l_build)?;
         d.set_item("alpha", s.alpha)?;
         d.set_item("degree_slack", s.degree_slack)?;
+        d.set_item(
+            "build_space",
+            match s.build_space {
+                BuildSpaceKind::Auto => "auto",
+                BuildSpaceKind::Same => "same",
+                BuildSpaceKind::Flipped => "flipped",
+            },
+        )?;
+        d.set_item("seed", s.seed)?;
+        d.set_item("max_batch_frac", s.max_batch_frac)?;
         d.set_item("code_bits", s.code_bits)?;
         d.set_item("question_bits", s.question_bits)?;
         d.set_item("rerank", s.rerank)?;
+        d.set_item("question_links", sw(s.question_links))?;
+        d.set_item("popular_links", sw(s.popular_links))?;
+        d.set_item("ood_ratio", s.ood_ratio)?;
+        d.set_item("q_topk", s.q_topk)?;
+        d.set_item("q_links_max", s.q_links_max)?;
+        d.set_item("q_rounds", s.q_rounds)?;
         d.set_item("learned_effort", s.learned_effort)?;
         d.set_item("effort_questions", s.effort_questions)?;
+        d.set_item("effort_apart", s.effort_apart)?;
+        d.set_item("n_replace", s.n_replace)?;
+        d.set_item(
+            "repair",
+            match s.repair {
+                Repair::Append => "append",
+                Repair::Prune => "prune",
+                Repair::Occlude => "occlude",
+            },
+        )?;
+        d.set_item("qlinks_refresh_every", s.qlinks_refresh_every)?;
+        d.set_item("cleanup_batch", s.cleanup_batch)?;
+        d.set_item("spare", s.spare)?;
+        d.set_item("renumber", s.renumber)?;
         d.set_item("track_usage", s.track_usage)?;
         d.set_item("audit_budget", s.audit_budget)?;
         d.set_item("relearn_every", s.relearn_every)?;
+        d.set_item(
+            "tune",
+            match s.tune {
+                Tune::Auto => "auto",
+                Tune::Off => "off",
+            },
+        )?;
         d.set_item("tune_target", s.tune_target)?;
-        d.set_item("renumber", s.renumber)?;
-        d.set_item("spare", s.spare)?;
+        d.set_item("max_bytes_per_item", s.max_bytes_per_item)?;
         Ok(d)
     }
 

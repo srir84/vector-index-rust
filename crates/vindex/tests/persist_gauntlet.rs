@@ -85,6 +85,17 @@ fn persistence_corruption_gauntlet_never_panics_or_ooms() {
         fs::rename(&real, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &real).unwrap();
         assert!(Index::load(&work, Numbers::Ram).is_err(), "symlinked snap dir must be rejected");
+
+        // Named pipe (FIFO) in place of meta.bin must fail immediately via O_NONBLOCK without hanging.
+        let _ = fs::remove_dir_all(&work);
+        idx.save(&work).unwrap();
+        let fifo_meta = active_snapshot_dir(&work).join("meta.bin");
+        fs::remove_file(&fifo_meta).unwrap();
+        let mk = std::process::Command::new("mkfifo").arg(&fifo_meta).status().unwrap();
+        assert!(mk.success(), "mkfifo failed");
+        let t0 = std::time::Instant::now();
+        assert!(Index::load(&work, Numbers::Ram).is_err(), "FIFO meta.bin must be rejected cleanly");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "FIFO load must not block");
     }
 
     // 3. Invalid semantic usage.json payloads must be rejected cleanly.
