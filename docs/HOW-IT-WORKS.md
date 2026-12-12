@@ -1,6 +1,6 @@
 # How vindex works
 
-The README says it in plain words; this page maps those plain words to standard ANN terminology and published papers. Paths in this page are from the repository's top folder.
+The README says it in plain words; this page maps those plain words to standard ANN terminology and published papers ([DESIGN.md](DESIGN.md) has historical algorithmic notes). Paths in this page are from the repository's top folder.
 
 ## The parts
 - **Graph:** a Vamana graph. Each item links to at most `r` others, chosen with alpha-pruning (`alpha`, called "slack" in the docs). A search is a beam search from one start item, with a candidate list of size L.

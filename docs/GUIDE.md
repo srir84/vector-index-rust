@@ -95,7 +95,7 @@ real = idx.checked_questions()      # the spot-checked queries, for rebuilding o
 
 ## Settings
 Pass any setting as a keyword argument, e.g. `vindex.Index(64, "cos", r=48, rerank=100)`.
-Every setting name, accepted type, and default value is defined in [`crates/vindex/src/index.rs`](../crates/vindex/src/index.rs) (`Settings`), mirrored in [`crates/vindex-py/python/vindex/__init__.pyi`](../crates/vindex-py/python/vindex/__init__.pyi) (enforced by pytest), and inspectable at runtime via `idx.settings()`.
+Every setting name, accepted type, and default value is defined in [`crates/vindex/src/index.rs`](../crates/vindex/src/index.rs) (`Settings`), mirrored in [`crates/vindex-py/python/vindex/__init__.pyi`](../crates/vindex-py/python/vindex/__init__.pyi) (enforced by pytest), and inspectable at runtime via `idx.settings()`. See [DESIGN.md](DESIGN.md) for historical algorithmic notes and [ARCHITECTURE.md](../ARCHITECTURE.md) for codebase layout.
 
 ## Experimental bucket search (`--features research`)
 The IVF-style bucket experiment (`build_buckets()` / `search_buckets()`) and raw validation helpers (`debug_*`) are gated behind Cargo feature `research` and excluded from default Rust and Python builds. To build with them for reproducing historical steps 39–40, pass `--features research` to `cargo` or `maturin`.

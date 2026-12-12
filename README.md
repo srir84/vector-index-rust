@@ -119,7 +119,7 @@ ssd = vindex.Index.load("my_index", vectors="ssd")             # mmap full vecto
 - **Popular-node extra links:** 2.4× faster on Llama (`0.42×` without them)
 - **Learned per-query stopping table:** 1.28× faster on GloVe (`0.78×` with a fixed list size)
 
-None of these parts is new on its own. The work is in combining them cleanly, unbiased online auditing, and portable SIMD execution. [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md) names the published work each part builds on, and [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md#what-each-piece-adds) measures what each adds.
+None of these parts is new on its own. The work is in combining them cleanly, unbiased online auditing, and portable SIMD execution. [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md) names the published work each part builds on, [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md#what-each-piece-adds) measures what each adds, and [docs/DESIGN.md](https://github.com/srir84/vector-index-rust/blob/main/docs/DESIGN.md) goes deeper.
 
 **Start reading the Rust core at:**
 - [`crates/vindex/src/codes.rs`](https://github.com/srir84/vector-index-rust/blob/main/crates/vindex/src/codes.rs) — 8-bit and 4-bit quantized vector packing with runtime-dispatched ARM NEON/SDOT and x86_64 AVX2+FMA / AVX-512 (F/BW/VNNI) scoring
@@ -131,7 +131,7 @@ None of these parts is new on its own. The work is in combining them cleanly, un
 ```text
 crates/vindex/      core Rust index library (no Python dependency, sealed public API)
 crates/vindex-py/   thin PyO3 + maturin Python bindings (cp310-abi3, PEP 561 .pyi stubs)
-docs/               user guide, benchmarks, ANN glossary, and docs/research/ build archive
+docs/               user guide, benchmarks, design notes, and docs/research/ build archive
 playground/         interactive browser UI & single-command dataset runner
 demo/               semantic search demo over 1.45M GooAQ answers
 page/               published GitHub Pages benchmark dashboard
@@ -156,7 +156,9 @@ validate/ tools/    reproducible validation checks & report/chart generators
 | If you want | Read |
 |---|---|
 | to install and use it (Python & Rust) | [docs/GUIDE.md](https://github.com/srir84/vector-index-rust/blob/main/docs/GUIDE.md), [playground/README.md](https://github.com/srir84/vector-index-rust/blob/main/playground/README.md) |
-| how it works in standard ANN terms | [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md) |
+| codebase orientation & data layout | [ARCHITECTURE.md](https://github.com/srir84/vector-index-rust/blob/main/ARCHITECTURE.md) |
+| how it works in standard ANN terms | [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md), [docs/DESIGN.md](https://github.com/srir84/vector-index-rust/blob/main/docs/DESIGN.md) |
+| M3 Max paired search benchmarks | [docs/M3-PERFORMANCE.md](https://github.com/srir84/vector-index-rust/blob/main/docs/M3-PERFORMANCE.md) |
 | security policy & trust boundaries | [SECURITY.md](https://github.com/srir84/vector-index-rust/blob/main/SECURITY.md) |
 | every benchmark number and caveat | [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md), and [the results page](https://srir84.github.io/vector-index-rust/page/results.html) |
 | release notes & version history | [CHANGELOG.md](https://github.com/srir84/vector-index-rust/blob/main/CHANGELOG.md) |
