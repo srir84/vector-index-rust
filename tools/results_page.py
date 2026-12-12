@@ -834,7 +834,7 @@ def build(ds, extra, missing):
   <code>validate/step33.py</code>.</p>
 </footer>
 </div>
-<script type="application/json" id="curves">{json.dumps(curves, separators=(",", ":"))}</script>
+<script type="application/json" id="curves">{json.dumps(curves, separators=(",", ":")).replace("</", "<\\/")}</script>
 <script>{JS}</script>
 """
     head = ('<title>vindex at Full Size</title>\n<meta name="claude:viewport-fit-sides" content="cover">\n'

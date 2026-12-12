@@ -1,5 +1,7 @@
 //! Python bindings for `vindex`: NumPy in, NumPy out. All index logic lives in the `vindex` crate.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -18,7 +20,7 @@ fn metric_of(name: &str) -> PyResult<Metric> {
 }
 
 fn to_py(e: ::vindex::Error) -> PyErr {
-    PyValueError::new_err(e.0)
+    PyValueError::new_err(e.message().to_string())
 }
 
 /// Normalize a 2D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `(rows, cols, Vec<T>)`
@@ -34,13 +36,10 @@ fn extract_c_2d<'py, T: Element + Copy>(
     if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, T>>() {
         let shape = arr.shape();
         let (rows, cols) = (shape[0], shape[1]);
-        let ptr = arr.data();
-        if arr.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
-            let len = rows.saturating_mul(cols);
-            // SAFETY: `arr` is C-contiguous, naturally aligned for `T`, holds `rows * cols` initialized `T`s,
-            // and the GIL is held while copying into an owned `Vec<T>`.
-            let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
-            return Ok((rows, cols, data));
+        if arr.is_c_contiguous() && (arr.data() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+            if let Ok(slice) = arr.as_slice() {
+                return Ok((rows, cols, slice.to_vec()));
+            }
         }
     }
     let np = py.import("numpy")?;
@@ -75,13 +74,10 @@ fn extract_c_1d<'py, T: Element + Copy>(
     what: &str,
 ) -> PyResult<Vec<T>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
-        let len = arr.shape()[0];
-        let ptr = arr.data();
-        if arr.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
-            // SAFETY: `arr` is C-contiguous, naturally aligned for `T`, holds `len` initialized `T`s,
-            // and the GIL is held while copying into an owned `Vec<T>`.
-            let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
-            return Ok(data);
+        if arr.is_c_contiguous() && (arr.data() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+            if let Ok(slice) = arr.as_slice() {
+                return Ok(slice.to_vec());
+            }
         }
     }
     let np = py.import("numpy")?;
@@ -113,7 +109,7 @@ fn id_of(id: i64) -> PyResult<u64> {
 #[cfg(feature = "research")]
 mod research {
     use super::*;
-    use ::vindex::codes::{Codes, Prepared};
+    use ::vindex::__internal::{Codes, Prepared};
 
     /// Search a supplied graph with full vectors and a fixed list size (validation helper).
     #[pyfunction]
@@ -147,7 +143,7 @@ mod research {
             return Err(PyValueError::new_err("entry, deg, or nbrs contains an out-of-range index"));
         }
         let (ids, dists, checks) = py.detach(|| {
-            ::vindex::debug::search_full_fixed(&xv, d, nbrsv, degv, slots, m, entry, &qv, list_size, k)
+            ::vindex::__internal::debug::search_full_fixed(&xv, d, nbrsv, degv, slots, m, entry, &qv, list_size, k)
         });
         Ok((
             Array2::from_shape_vec((nq, k), ids).expect("shape").into_pyarray(py),
@@ -481,11 +477,14 @@ impl PyIndex {
             let shape = arr2.shape();
             let (rows, cols) = (shape[0], shape[1]);
             self.check_cols(cols, "q")?;
-            let ptr = arr2.data();
-            if arr2.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-                let len = rows.saturating_mul(cols);
-                let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
-                (false, rows, data)
+            if arr2.is_c_contiguous() && (arr2.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                if let Ok(slice) = arr2.as_slice() {
+                    (false, rows, slice.to_vec())
+                } else {
+                    let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+                    self.check_cols(cols, "q")?;
+                    (false, rows, data)
+                }
             } else {
                 let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
                 self.check_cols(cols, "q")?;
@@ -496,10 +495,13 @@ impl PyIndex {
             if len != self.dim {
                 return Err(PyValueError::new_err(format!("q has {len} elements; this index has {}", self.dim)));
             }
-            let ptr = arr1.data();
-            if arr1.is_c_contiguous() && (ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-                let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
-                (true, 1, data)
+            if arr1.is_c_contiguous() && (arr1.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                if let Ok(slice) = arr1.as_slice() {
+                    (true, 1, slice.to_vec())
+                } else {
+                    let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
+                    (true, 1, data)
+                }
             } else {
                 let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
                 (true, 1, data)
@@ -607,7 +609,7 @@ impl PyIndex {
         rounds: usize,
         per_centre: usize,
     ) -> PyResult<()> {
-        let eta = eta.unwrap_or_else(|| ::vindex::buckets::default_eta(self.dim));
+        let eta = eta.unwrap_or_else(|| ::vindex::__internal::buckets::default_eta(self.dim));
         let pool = match threads {
             Some(t) => Some(self.pool(t)?),
             None => None,
@@ -664,10 +666,17 @@ impl PyIndex {
     }
 
     /// Load a saved index folder. `vectors="ram"` (default) supports search + mutation; `vectors="ssd"` maps
-    /// full vectors read-only (`numbers` is accepted as an alias for `vectors`).
+    /// full vectors read-only (`numbers` is accepted as an alias for `vectors`). Pass `max_memory_bytes` to
+    /// enforce a peak RAM cap when loading untrusted folders.
     #[staticmethod]
-    #[pyo3(signature = (path, vectors=None, *, numbers=None))]
-    fn load(py: Python<'_>, path: std::path::PathBuf, vectors: Option<&str>, numbers: Option<&str>) -> PyResult<Self> {
+    #[pyo3(signature = (path, vectors=None, *, numbers=None, max_memory_bytes=None))]
+    fn load(
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        vectors: Option<&str>,
+        numbers: Option<&str>,
+        max_memory_bytes: Option<usize>,
+    ) -> PyResult<Self> {
         let storage = match (vectors, numbers) {
             (Some(_), Some(_)) => return Err(PyValueError::new_err("pass vectors or numbers, not both")),
             (Some(v), None) | (None, Some(v)) => v,
@@ -678,8 +687,66 @@ impl PyIndex {
             "ssd" => ::vindex::Numbers::Ssd,
             _ => return Err(PyValueError::new_err("vectors must be \"ram\" or \"ssd\"")),
         };
-        let inner = py.detach(|| ::vindex::Index::load(&path, mode)).map_err(to_py)?;
+        let opts = ::vindex::LoadOptions { max_memory_bytes };
+        let inner = py.detach(|| ::vindex::Index::load_with_options(&path, mode, opts)).map_err(to_py)?;
         Ok(PyIndex::wrap(inner))
+    }
+
+    /// Number of live items in the index (`len(idx)`).
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self.read()?.len())
+    }
+
+    /// Concise string representation (`repr(idx)`).
+    fn __repr__(&self) -> PyResult<String> {
+        let g = self.read()?;
+        Ok(format!(
+            "Index(dim={}, metric={:?}, len={}, calibrated={})",
+            g.dim(),
+            g.metric().name(),
+            g.len(),
+            g.has_learned_effort()
+        ))
+    }
+
+    /// Vector dimensionality.
+    #[getter]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Distance metric name (`"cos"`, `"ip"`, or `"l2"`).
+    #[getter]
+    fn metric(&self) -> PyResult<&'static str> {
+        Ok(self.read()?.metric().name())
+    }
+
+    /// Whether a calibrated effort table is available for `target=...` searches.
+    fn has_learned_effort(&self) -> PyResult<bool> {
+        Ok(self.read()?.has_learned_effort())
+    }
+
+    /// Active settings as a dictionary.
+    fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let g = self.read()?;
+        let s = g.settings();
+        let d = PyDict::new(py);
+        d.set_item("r", s.r)?;
+        d.set_item("l_build", s.l_build)?;
+        d.set_item("alpha", s.alpha)?;
+        d.set_item("degree_slack", s.degree_slack)?;
+        d.set_item("code_bits", s.code_bits)?;
+        d.set_item("question_bits", s.question_bits)?;
+        d.set_item("rerank", s.rerank)?;
+        d.set_item("learned_effort", s.learned_effort)?;
+        d.set_item("effort_questions", s.effort_questions)?;
+        d.set_item("track_usage", s.track_usage)?;
+        d.set_item("audit_budget", s.audit_budget)?;
+        d.set_item("relearn_every", s.relearn_every)?;
+        d.set_item("tune_target", s.tune_target)?;
+        d.set_item("renumber", s.renumber)?;
+        d.set_item("spare", s.spare)?;
+        Ok(d)
     }
 
     /// Add one item (its id must be new and non-negative).
@@ -703,12 +770,13 @@ impl PyIndex {
     }
 
     /// Calibrate the effort table from training queries on the current live items.
-    #[pyo3(signature = (train_queries=None, *, train_questions=None))]
+    #[pyo3(signature = (train_queries=None, *, train_questions=None, threads=None))]
     fn learn_effort(
         &self,
         py: Python<'_>,
         train_queries: Option<&Bound<'_, PyAny>>,
         train_questions: Option<&Bound<'_, PyAny>>,
+        threads: Option<usize>,
     ) -> PyResult<()> {
         let raw = match (train_queries, train_questions) {
             (Some(_), Some(_)) => return Err(PyValueError::new_err("pass train_queries or train_questions, not both")),
@@ -717,7 +785,18 @@ impl PyIndex {
         };
         let (_, cols, tq) = extract_c_2d::<f32>(py, raw, "float32", "train_queries")?;
         self.check_cols(cols, "train_queries")?;
-        py.detach(|| self.read()?.learn_effort(&tq).map_err(to_py))
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        py.detach(|| {
+            let g = self.read()?;
+            let run = || g.learn_effort(&tq).map_err(to_py);
+            match pool {
+                Some(p) => p.install(run),
+                None => run(),
+            }
+        })
     }
 
     /// List size per hardness bin (hardest first) and bin cut points for a target recall.

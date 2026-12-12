@@ -1,6 +1,16 @@
 //! The link map: a fixed number of link slots per item, a degree, and an alive mark; plus extra links for
 //! popular items (part 3).
 
+/// Extra shortcut links for popular items (DESIGN.md section 22): item `u`'s are
+/// `flat[at[u]..][..n[u]]`. Held as `Option<ExtraLinks>` inside `Graph` so the three arrays
+/// are always sized and swapped atomically.
+#[derive(Clone, Debug)]
+pub struct ExtraLinks {
+    pub at: Vec<u32>,
+    pub n: Vec<u8>,
+    pub flat: Vec<u32>,
+}
+
 /// Links stored flat: `slots` entries per item, of which the first `deg[u]` are used.
 #[derive(Clone, Debug)]
 pub struct Graph {
@@ -8,11 +18,7 @@ pub struct Graph {
     pub nbrs: Vec<u32>,
     pub deg: Vec<u32>,
     pub alive: Vec<u8>,
-    /// Extra links for popular items (DESIGN.md section 22): item u's are `extra[extra_at[u]..][..extra_n[u]]`, and
-    /// most items have none. All three are empty when the map has no extra links.
-    pub extra_at: Vec<u32>,
-    pub extra_n: Vec<u8>,
-    pub extra: Vec<u32>,
+    pub extra: Option<ExtraLinks>,
 }
 
 impl Graph {
@@ -22,9 +28,7 @@ impl Graph {
             nbrs: vec![0; capacity * slots],
             deg: vec![0; capacity],
             alive: vec![0; capacity],
-            extra_at: Vec::new(),
-            extra_n: Vec::new(),
-            extra: Vec::new(),
+            extra: None,
         }
     }
 
@@ -40,15 +44,7 @@ impl Graph {
         let mut alive = Vec::new();
         alive.try_reserve_exact(capacity).ok()?;
         alive.resize(capacity, 0);
-        Some(Graph {
-            slots,
-            nbrs,
-            deg,
-            alive,
-            extra_at: Vec::new(),
-            extra_n: Vec::new(),
-            extra: Vec::new(),
-        })
+        Some(Graph { slots, nbrs, deg, alive, extra: None })
     }
 
     /// Build from arrays (e.g. a map exported from the prototype). Every item is alive.
@@ -56,42 +52,70 @@ impl Graph {
     pub fn from_parts(nbrs: Vec<u32>, deg: Vec<u32>, slots: usize) -> Self {
         let n = deg.len();
         assert_eq!(nbrs.len(), n * slots, "nbrs must be n x slots");
-        Graph { slots, nbrs, deg, alive: vec![1; n], extra_at: Vec::new(), extra_n: Vec::new(), extra: Vec::new() }
+        Graph { slots, nbrs, deg, alive: vec![1; n], extra: None }
     }
 
     /// Item u's extra links (none for most items, and for every item when the map has none).
     #[inline]
     pub fn extra_links(&self, u: usize) -> &[u32] {
-        if self.extra_n.is_empty() {
-            return &[];
+        match &self.extra {
+            None => &[],
+            Some(ex) => {
+                let a = ex.at[u] as usize;
+                &ex.flat[a..a + ex.n[u] as usize]
+            }
         }
-        let a = self.extra_at[u] as usize;
-        &self.extra[a..a + self.extra_n[u] as usize]
     }
 
+    #[inline]
     pub fn has_extra(&self) -> bool {
-        !self.extra_n.is_empty()
+        self.extra.is_some()
+    }
+
+    pub fn popular_item_count(&self) -> usize {
+        self.extra.as_ref().map_or(0, |ex| ex.n.iter().filter(|&&k| k > 0).count())
+    }
+
+    pub fn extra_link_count(&self) -> usize {
+        self.extra.as_ref().map_or(0, |ex| ex.n.iter().map(|&k| k as usize).sum())
+    }
+
+    pub fn extra_bytes(&self) -> usize {
+        self.extra.as_ref().map_or(0, |ex| ex.at.len() * 4 + ex.n.len() + ex.flat.len() * 4)
+    }
+
+    pub fn clear_slot_extra(&mut self, u: usize) {
+        if let Some(ex) = &mut self.extra {
+            ex.at[u] = 0;
+            ex.n[u] = 0;
+        }
     }
 
     /// Replace every extra link: `lists` holds (item, its extra links), at most 255 each.
+    /// Guards flat-array offset against `u32::MAX` overflow.
     pub fn set_extra(&mut self, lists: &[(u32, Vec<u32>)]) {
         let cap = self.capacity();
-        self.extra_at = vec![0; cap];
-        self.extra_n = vec![0; cap];
-        self.extra.clear();
+        let mut at = vec![0u32; cap];
+        let mut n = vec![0u8; cap];
+        let mut flat = Vec::new();
         for (u, l) in lists {
             let l = &l[..l.len().min(255)];
-            self.extra_at[*u as usize] = self.extra.len() as u32;
-            self.extra_n[*u as usize] = l.len() as u8;
-            self.extra.extend_from_slice(l);
+            let Ok(off) = u32::try_from(flat.len()) else {
+                break;
+            };
+            if flat.len().checked_add(l.len()).and_then(|end| u32::try_from(end).ok()).is_none() {
+                break;
+            }
+            at[*u as usize] = off;
+            n[*u as usize] = l.len() as u8;
+            flat.extend_from_slice(l);
         }
+        self.extra = Some(ExtraLinks { at, n, flat });
     }
 
     /// Drop every extra link.
     pub fn clear_extra(&mut self) {
-        self.extra_at = Vec::new();
-        self.extra_n = Vec::new();
-        self.extra = Vec::new();
+        self.extra = None;
     }
 
     #[inline]
@@ -132,9 +156,9 @@ impl Graph {
             self.nbrs.resize(capacity * self.slots, 0);
             self.deg.resize(capacity, 0);
             self.alive.resize(capacity, 0);
-            if self.has_extra() {
-                self.extra_at.resize(capacity, 0);
-                self.extra_n.resize(capacity, 0);
+            if let Some(ex) = &mut self.extra {
+                ex.at.resize(capacity, 0);
+                ex.n.resize(capacity, 0);
             }
         }
     }

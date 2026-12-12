@@ -203,3 +203,52 @@ def test_day_zero_quickstart_1d_search_and_adapt_queries(data, tmp_path):
         idx.search(q[:2], k=5, list_size=10, threads=10**6)
     with pytest.raises(ValueError):
         idx.search(q[0], k=5, list_size=10, threads=10**6)
+
+
+def test_python_ergonomics_memory_budget_and_concurrency(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(77)
+    x = rng.standard_normal((240, 12)).astype(np.float32)
+    q = rng.standard_normal((40, 12)).astype(np.float32)
+    idx = vindex.Index(12, "cos", r=8, l_build=20, effort_questions=40, tune="off")
+    idx.build(x)
+    assert len(idx) == 240
+    assert idx.dim == 12
+    assert idx.metric == "cos"
+    assert not idx.has_learned_effort()
+    assert "dim=12" in repr(idx)
+    assert idx.settings()["r"] == 8
+
+    idx.learn_effort(q, threads=2)
+    assert idx.has_learned_effort()
+    table, cuts = idx.effort_table(0.95)
+    assert len(table) == len(cuts) + 1
+
+    # Save + load with explicit max_memory_bytes budget
+    folder = tmp_path / "budget"
+    idx.save(folder)
+    with pytest.raises(ValueError):
+        vindex.Index.load(folder, max_memory_bytes=128)
+    loaded = vindex.Index.load(folder, max_memory_bytes=32 * 1024 * 1024)
+    assert len(loaded) == 240
+
+    # Concurrent search, audit, save, and add/delete across Python threads must never deadlock or crash
+    def searcher(tid):
+        for i in range(15):
+            ids, dists, _ = loaded.search(q[(tid + i) % len(q)], k=5, target=0.95)
+            assert ids.shape == (5,) and dists.shape == (5,)
+
+    def mutator():
+        for j in range(10):
+            loaded.add(10_000 + j, x[j])
+            loaded.delete(10_000 + j)
+            loaded.audit()
+            loaded.save(folder)
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = [ex.submit(searcher, t) for t in range(4)]
+        futs.append(ex.submit(mutator))
+        for f in futs:
+            f.result()
+    assert len(loaded) == 240

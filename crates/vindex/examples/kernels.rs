@@ -3,8 +3,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use vindex::codes::{dot_u8, dot_u8_n};
-use vindex::metric::{dot, dot_n};
+use vindex::__internal::{dot, dot_n, dot_u8, dot_u8_n};
 
 fn main() {
     for d in [128usize, 200, 768] {

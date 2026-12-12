@@ -1,5 +1,5 @@
-# Build, lint, doc-check, and test on macOS (Apple Silicon: NEON + runtime dotprod)
-# and Linux x86_64 (runtime AVX2 + FMA).
+# Build, lint, doc-check, and test on macOS (Apple Silicon: NEON + runtime dotprod/i8mm),
+# Linux x86_64 (runtime AVX2 + FMA), Linux ARM64 (Graviton/aarch64), and MSRV 1.89.
 name: CI
 
 on:
@@ -11,11 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  msrv:
+    name: MSRV (Rust 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Check core crate on MSRV 1.89
+        run: cargo check --locked --release -p vindex --all-targets
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,22 +34,24 @@ jobs:
       - name: Rustdoc
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps -p vindex
+        run: cargo doc --locked --no-deps -p vindex
       - name: Clippy (default and all-features)
         run: |
-          cargo clippy --release --all-targets -- -D warnings
-          cargo clippy --release --all-targets --all-features -- -D warnings
+          cargo clippy --locked --release --all-targets -- -D warnings
+          cargo clippy --locked --release --all-targets --all-features -- -D warnings
       - name: Rust tests (default and all-features)
         run: |
-          cargo test --release -p vindex
-          cargo test --release -p vindex --all-features
+          cargo test --locked --release -p vindex
+          cargo test --locked --release -p vindex --all-features
       - name: Examples
-        run: cargo run --release -p vindex --example basic
+        run: cargo run --locked --release -p vindex --example basic
       - uses: astral-sh/setup-uv@v6
       - name: Build Python package
         run: |
           uv venv --python 3.12 .venv
           uv pip install --python .venv numpy maturin pytest
           tools/build_py.sh
-      - name: Python tests
-        run: .venv/bin/python -I -m pytest tests/ -v
+      - name: Python tests and wheel smoke test
+        run: |
+          .venv/bin/python -I -m pytest tests/ -v
+          .venv/bin/python -I tools/smoke_test_wheel.py

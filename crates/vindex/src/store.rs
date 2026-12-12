@@ -1,5 +1,7 @@
 //! The full numbers, one row of `dim` floats per slot: in memory, or a file mapped from disk (SSD mode).
 
+#![allow(unsafe_code)]
+
 use std::fs::OpenOptions;
 use std::path::Path;
 

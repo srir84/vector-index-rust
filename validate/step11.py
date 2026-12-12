@@ -170,7 +170,9 @@ def measure_ssd(name, idx, T, work):
     Q = load(name, "q_test")
     folder = work / name
     idx.save(str(folder))
-    nums = folder / "numbers.f32"
+    cur = folder / "CURRENT"
+    snap = folder / cur.read_text().strip() if cur.exists() else folder
+    nums = snap / "numbers.f32"
     b = vindex.Index.load(str(folder), numbers="ssd")
     same = all(np.array_equal(x, y) for x, y in zip(b.search(Q, k=10, target=T, threads=16), idx.search(Q, k=10, target=T, threads=16)))
     drop = lambda: drop_from_cache(nums)

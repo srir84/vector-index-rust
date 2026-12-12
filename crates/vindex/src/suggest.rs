@@ -70,17 +70,28 @@ impl Index {
         }
 
         // stale learned effort table after heavy churn
-        if self.has_learned_effort() && alive > 0 {
-            let eg = self.effort_gen.load(std::sync::atomic::Ordering::Relaxed);
-            let stale_changes = self.generation.saturating_sub(eg);
-            let threshold = (alive / 10).max(100) as u64;
-            if stale_changes >= threshold {
-                out.push(note(
-                    "Learned effort table may be stale after index mutations.".into(),
-                    format!("{stale_changes} mutations occurred since effort calibration (live items: {alive}). \
-                             Run audit() or adapt_queries()/learn_effort() to recalibrate."),
-                ));
+        if let Some(calib) = self.calibrated() {
+            if alive > 0 {
+                let stale_changes = self.generation.saturating_sub(calib.generation);
+                let threshold = (alive / 10).max(100) as u64;
+                if stale_changes >= threshold {
+                    out.push(note(
+                        "Learned effort table may be stale after index mutations.".into(),
+                        format!("{stale_changes} mutations occurred since effort calibration (live items: {alive}). \
+                                 Run audit() or adapt_queries()/learn_effort() to recalibrate."),
+                    ));
+                }
             }
+        }
+
+        // lazy flipped build-space cache retained after mutations (visible in memory().other)
+        if let Some(f) = &self.flipped {
+            let mb = (f.len() * 4) as f64 / (1024.0 * 1024.0);
+            out.push(note(
+                "Flipped build-space vectors are cached in memory for mutations.".into(),
+                format!("Holding {mb:.1} MiB of transformed build vectors (included in memory().other) so \
+                         incremental add/delete/update stay fast; save() and reload to release them."),
+            ));
         }
 
         // accuracy below a target (emits alert when below target before auto-relearn can run, or when auto-relearn is off)
