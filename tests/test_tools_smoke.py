@@ -170,6 +170,16 @@ def test_unsafe_code_allowlist_and_sealed_api_surface():
         f"unexpected public modules exposed in crates/vindex/src/lib.rs: {sorted(pub_mods)}"
     )
 
+    # 4. Top-level `use std::os::unix` imports must be gated with #[cfg(unix)] for cross-platform builds.
+    for rs in (ROOT / "crates" / "vindex").rglob("*.rs"):
+        lines = rs.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            if re.match(r"^use\s+std::os::unix\b", line):
+                prev = lines[idx - 1].strip() if idx > 0 else ""
+                assert "#[cfg(unix)]" in prev, (
+                    f"{rs.relative_to(ROOT)}:{idx + 1} has unguarded top-level `use std::os::unix`"
+                )
+
 
 def test_markdown_relative_links_exist():
     """Verify local relative file links in active markdown docs point to existing files."""

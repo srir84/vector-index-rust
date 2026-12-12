@@ -94,33 +94,8 @@ real = idx.checked_questions()      # the spot-checked queries, for rebuilding o
 ```
 
 ## Settings
-Pass them as keywords, e.g. `vindex.Index(64, "cos", r=48, rerank=100)`. The main ones:
-
-| Setting | Default | What it does |
-|---|---|---|
-| `r` | 32 | max links per item |
-| `l_build` | 200 | build search list size: higher makes a better graph, more slowly |
-| `alpha` | 1.2 | Vamana pruning slack |
-| `rerank` | 50 | top candidates re-scored with exact `float32` vectors (`tune="auto"` also tries 15 and 25) |
-| `learned_effort` | true | learn per-query early-stopping table when `train_queries` or `adapt_queries()` is provided |
-| `question_links` | auto | query-guided OOD links: `auto`, `on`, or `off` |
-| `build_space` | auto | for `ip`, build graph on Möbius-transformed vectors `x / |x|²`: `auto`, `same`, or `flipped` |
-| `seed` | 7 | build order random seed |
-| `tune` | auto | self-tune graph degree, slack, code width, rerank, and popular links at build when `train_queries` is given (`auto` or `off`; skipped automatically when `train_queries=None`) |
-| `max_bytes_per_item` | 0 | skip tuning choices exceeding this RAM budget per item (`0`: no limit) |
-| `question_bits` | 16 | query quantization against codes: `16` (i16), `32` (f32), or `8` (i8; `code_bits=4` requires `question_bits=16` and rejects other values with `ValueError`) |
-| `code_bits` | 8 | `8` (SQ8), `4` (SQ4, 2 values/byte), or `0` (exact `float32` walk) |
-| `audit_budget` | 0.02 | target fraction of search work spent on unbiased online spot checks (`0`: off) |
-| `relearn_every` | 500 | relearn effort table after this many new spot checks if a target is missed (`0`: never) |
-| `track_usage` | true | record online usage stats |
-| `effort_apart` | true | split training queries into disjoint sets for query links, effort calibration, and tuning timing |
-| `renumber` | true | BFS-reorder node slots after build for memory locality |
-| `popular_links` | auto | extra edges between popular answer nodes on clustered workloads: `auto`, `on`, or `off` |
-| `repair` | occlude | how `delete` repairs inbound neighbors: `occlude`, `append`, or `prune` |
-| `n_replace` | 8 | replacement candidates offered to each neighbor on `delete` |
-| `qlinks_refresh_every` | 0 | automatic query-link refresh interval (`0`: explicit `refresh_query_links()` only; avoids surprise stalls on `add()`) |
-
-[DESIGN.md](DESIGN.md) explains the algorithmic details behind each component.
+Pass any setting as a keyword argument, e.g. `vindex.Index(64, "cos", r=48, rerank=100)`.
+Every setting name, accepted type, and default value is defined in [`crates/vindex/src/index.rs`](../crates/vindex/src/index.rs) (`Settings`), mirrored in [`crates/vindex-py/python/vindex/__init__.pyi`](../crates/vindex-py/python/vindex/__init__.pyi) (enforced by pytest), and inspectable at runtime via `idx.settings()`.
 
 ## Experimental bucket search (`--features research`)
 The IVF-style bucket experiment (`build_buckets()` / `search_buckets()`) and raw validation helpers (`debug_*`) are gated behind Cargo feature `research` and excluded from default Rust and Python builds. To build with them for reproducing historical steps 39–40, pass `--features research` to `cargo` or `maturin`.
@@ -141,7 +116,7 @@ REUSE_GRID=1 validate/run_all.sh         # each build step's check, against the 
 validate/run_all.sh 9 10                 # or just some steps
 ```
 
-- **CI** (`.github/workflows/ci.yml`) runs rustdoc (`-D warnings`), clippy, Rust tests (default and `--all-features`, including adversarial tests in `crates/vindex/tests/adversarial.rs`), examples, and Python `pytest` on macOS (Apple Silicon: NEON + runtime SDOT) and Linux x86_64 (runtime AVX2+FMA) using stable Rust.
+- **CI** (`.github/workflows/ci.yml`) is the authoritative verification matrix (MSRV, rustdoc, clippy, Rust unit/adversarial/persistence suites, examples, Python `pytest`, and wheel smoke test across macOS ARM64, Linux `x86_64`, and Linux `aarch64`).
 
 - **`validate/run_all.sh`** needs [vector-index-experiments](https://github.com/srir84/vector-index-experiments) cloned next to this repository's folder (or its path in `VINDEX_EXPERIMENTS`), with its prepared data (about 57 GB). Without it, the archived results are in `validate/results/`. Note: historical step 2 requires regenerating `validate/fixtures/glove_v0_map.npz` via `validate/export_prototype_map.py`, and scripts using `debug_*` or `build_buckets` require building with `--features research`. `cargo test` and the playground need nothing else. With the data, `run_all.sh` takes about an hour and a half.
   - `REUSE_GRID=1` reuses steps 18 and 21's saved grids: every choice of links, slack and copy size, built at full size and timed. Without it, they are made again, which takes about an hour more.
@@ -154,19 +129,3 @@ validate/run_all.sh 9 10                 # or just some steps
   - ScaNN runs in Docker, which must be running for the rivals' runs.
 - **The reports' numbers are checked too:** `validate/step33.py` (the results page), `validate/step43.py` (`docs/research/REPORT.md` part 5 and `docs/research/WRITE-UP.md`) and `validate/step47_readme.py` (the two tables in `docs/BENCHMARK.md`) check every number against the results files.
 - **`docs/research/STEPS.md`** says what each historical step checks and what it found.
-
-## Files
-| File | What it holds |
-|---|---|
-| `README.md` | project overview, Day-0 quickstart, highlights, and trade-offs |
-| `ARCHITECTURE.md` | codebase orientation, module map, memory/disk layout, and concurrency model |
-| `docs/GUIDE.md`, `docs/HOW-IT-WORKS.md`, `docs/BENCHMARK.md` | this guide, standard ANN terminology, and full benchmark tables + caveats |
-| `docs/DESIGN.md` | deep-dive algorithmic design notes |
-| `docs/research/` | archived 5-part research history (`WRITE-UP.md`, `REPORT.md`, `SPEC.md`, `STEPS.md`) |
-| `playground/` | try it on a public dataset or your own file, from the command line or a browser page |
-| `demo/` | ask questions of GooAQ's 1.45 million Google answers on your own machine |
-| `crates/vindex` | the core Rust index library (plus `tests/adversarial.rs`) |
-| `crates/vindex-py` | the Python package (`cp310-abi3` + PEP 561 `.pyi` stubs) |
-| `validate/` | historical validation steps, plus `run_all.sh` |
-| `tests/` | Python integration tests |
-| `tools/` | `build_py.sh`, `build_py_pgo.sh`, `smoke_test_wheel.py`, `draw_report.py`, `results_page.py`, `record_playground.py` |

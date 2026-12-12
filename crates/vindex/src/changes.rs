@@ -428,5 +428,32 @@ mod tests {
         assert!(idx.graph.is_alive(new_slot as usize));
         let out = idx.search(&far, 1, Effort::List(40)).unwrap();
         assert_eq!(out.ids[0], 42);
+        idx.check_invariants();
+    }
+
+    #[test]
+    fn update_preserves_ip_mobius_ranking_and_invariants() {
+        let (n, d) = (400, 12);
+        let x = data(n, d, 802);
+        let s = Settings { r: 16, l_build: 48, code_bits: 8, learned_effort: false, question_links: Switch::Off, ..Settings::default() };
+        let mut idx = Index::new(d, Metric::Ip, s).unwrap();
+        let ids: Vec<u64> = (0..n as u64).collect();
+        idx.build(&x, &ids, None).unwrap();
+        assert!(idx.flipped.is_none(), "Möbius build space must be dropped after build");
+
+        let old_slot = idx.slot_of[&17];
+        // Update ID 17 to a strong directional vector; independent IP oracle expects dist == -dot(q, new_v).
+        let new_v: Vec<f32> = (0..d).map(|i| if i == 0 { 10.0 } else { 0.25 }).collect();
+        let q: Vec<f32> = (0..d).map(|i| if i == 0 { 2.0 } else { 0.0 }).collect();
+        let expected_dist = -20.0f32;
+
+        idx.update(17, &new_v).unwrap();
+        assert_ne!(idx.slot_of[&17], old_slot, "IP update must retire old slot");
+        assert!(!idx.graph.is_alive(old_slot as usize));
+        idx.check_invariants();
+
+        let out = idx.search(&q, 5, Effort::List(80)).unwrap();
+        assert_eq!(out.ids[0], 17, "updated IP item must rank #1");
+        assert!((out.dists[0] - expected_dist).abs() < 1e-4, "IP dist {} != {expected_dist}", out.dists[0]);
     }
 }
