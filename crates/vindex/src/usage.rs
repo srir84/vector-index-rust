@@ -124,21 +124,21 @@ impl Usage {
     }
 
     pub fn merge(&mut self, o: &Usage) {
-        self.calls += o.calls;
-        self.questions += o.questions;
-        self.checks += o.checks;
-        self.rechecks += o.rechecks;
-        self.nanos += o.nanos;
-        self.fixed += o.fixed;
-        self.bins.iter_mut().zip(&o.bins).for_each(|(a, b)| *a += b);
-        self.time.iter_mut().zip(&o.time).for_each(|(a, b)| *a += b);
-        self.gap.iter_mut().zip(&o.gap).for_each(|(a, b)| *a += b);
+        self.calls = self.calls.saturating_add(o.calls);
+        self.questions = self.questions.saturating_add(o.questions);
+        self.checks = self.checks.saturating_add(o.checks);
+        self.rechecks = self.rechecks.saturating_add(o.rechecks);
+        self.nanos = self.nanos.saturating_add(o.nanos);
+        self.fixed = self.fixed.saturating_add(o.fixed);
+        self.bins.iter_mut().zip(&o.bins).for_each(|(a, b)| *a = a.saturating_add(*b));
+        self.time.iter_mut().zip(&o.time).for_each(|(a, b)| *a = a.saturating_add(*b));
+        self.gap.iter_mut().zip(&o.gap).for_each(|(a, b)| *a = a.saturating_add(*b));
     }
 
     /// The numbers worth reading. `item_gap` is the items' own median angle distance to their nearest other item.
     pub fn report(&self, item_gap: Option<f32>) -> UsageReport {
         let q = self.questions.max(1) as f64;
-        let learned = self.questions - self.fixed;
+        let learned = self.questions.saturating_sub(self.fixed);
         let hardness: Vec<f64> = self.bins.iter().map(|&b| b as f64 / learned.max(1) as f64).collect();
         let median_gap = quantile(&self.gap, GAP_FIRST, 0.5);
         UsageReport {

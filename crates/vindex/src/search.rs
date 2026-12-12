@@ -418,6 +418,7 @@ impl BeamHeaps {
 
 /// Run the same walk on a graph with no tombstones. When a distance is NaN,
 /// the caller restarts with the sorted list to preserve its comparison semantics.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn heap_walk<S: Score>(
     g: &Graph,
     start: u32,
@@ -426,6 +427,7 @@ pub(crate) fn heap_walk<S: Score>(
     list: &mut SortedList,
     first: usize,
     reads: usize,
+    record_stage1: bool,
     grow: impl FnOnce(f32) -> usize,
 ) -> Option<u64> {
     let mut heaps = std::mem::take(&mut list.heaps);
@@ -441,8 +443,13 @@ pub(crate) fn heap_walk<S: Score>(
             return None;
         }
         visited.mark(start);
-        heaps.add::<true>(start, d, first);
-        let mut checks = 1 + heaps.advance::<S, true>(g, visited, sc, first)?;
+        let mut checks = if record_stage1 {
+            heaps.add::<true>(start, d, first);
+            1 + heaps.advance::<S, true>(g, visited, sc, first)?
+        } else {
+            heaps.add::<false>(start, d, first);
+            1 + heaps.advance::<S, false>(g, visited, sc, first)?
+        };
         // Learned effort stops stage 1 with at most L1+1 entries; find the L1-th (runner-up) without
         // relying on BinaryHeap's internal slice layout (kept.len() <= 11 here).
         let kth = if heaps.kept.len() == crate::effort::L1 + 1 {
@@ -461,6 +468,7 @@ pub(crate) fn heap_walk<S: Score>(
         };
         let next = grow(heaps.items[payload_index(kth)].d);
         if next > first {
+            debug_assert!(record_stage1, "stage growth requires stage-1 candidate recording");
             heaps.activate(next);
             checks += if reads > next {
                 heaps.advance::<S, true>(g, visited, sc, next)?
@@ -468,7 +476,7 @@ pub(crate) fn heap_walk<S: Score>(
                 heaps.advance::<S, false>(g, visited, sc, next)?
             };
         }
-        if reads <= next {
+        if reads <= next || !record_stage1 {
             heaps.candidates.clear();
             heaps.candidates.extend(heaps.kept.iter().copied());
         }
@@ -484,9 +492,10 @@ pub(crate) fn heap_walk<S: Score>(
         }
         Some(checks)
     })();
-    // Cap retained per-worker payload allocation after pathological equal-distance walks.
-    if heaps.items.capacity() > 16_384 && heaps.items.capacity() > list.cap.saturating_mul(8) {
-        heaps.items = Vec::new();
+    // Cap retained per-worker payload allocation after pathological equal-distance walks without
+    // thrashing glibc mmap/munmap on normal high-recall searches.
+    if heaps.items.capacity() > 65_536 && heaps.items.capacity() > list.cap.saturating_mul(32) {
+        heaps.items.shrink_to(list.cap.saturating_mul(8).max(4096));
     }
     list.heaps = heaps;
     res
@@ -608,7 +617,8 @@ mod tests {
                 let mut b = Scratch::default();
                 b.list.reset(cap);
                 b.visited.begin(n);
-                let checks = heap_walk(&graph, 0, &mut b.visited, &mut score, &mut b.list, first, reads, |d| {
+                let record_stage1 = next > first || reads > first;
+                let checks = heap_walk(&graph, 0, &mut b.visited, &mut score, &mut b.list, first, reads, record_stage1, |d| {
                     if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
                     next
                 });

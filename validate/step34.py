@@ -33,7 +33,8 @@ SAME = 0.999
 
 def ask(q):
     u = f"http://127.0.0.1:{PORT}/search?" + urllib.parse.urlencode({"q": q, "numbers": 1})
-    with urllib.request.urlopen(u, timeout=60) as r:
+    req = urllib.request.Request(u, headers={"X-Demo": "1"})
+    with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())
 
 

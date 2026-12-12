@@ -218,17 +218,18 @@ impl SpotChecks {
     /// far (the window), not just those counted since the last reset: a few very wrong questions carry much of the
     /// error, and a small group often misses them.
     pub fn estimates(&self) -> Vec<Estimate> {
+        let mut by_label: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
+        for c in &self.window {
+            if matches!(c.effort, Effort::Target(_)) && c.table_epoch != self.table_epoch {
+                continue;
+            }
+            by_label.entry(label(c.effort, c.k)).or_default().push(c.correct as f64 / c.k.max(1) as f64);
+        }
         self.sums
             .iter()
             .map(|(l, s)| {
-                let is_target = l.starts_with("target ");
-                let seen: Vec<f64> = self
-                    .window
-                    .iter()
-                    .filter(|c| label(c.effort, c.k) == *l && (!is_target || c.table_epoch == self.table_epoch))
-                    .map(|c| c.correct as f64 / c.k.max(1) as f64)
-                    .collect();
-                estimate(l, s, &seen)
+                let seen = by_label.get(l).map_or(&[][..], Vec::as_slice);
+                estimate(l, s, seen)
             })
             .collect()
     }
@@ -250,7 +251,6 @@ impl SpotChecks {
         self.avg_checks = 0.0;
         self.seen_queries = 0;
         self.pending.clear();
-        self.table_epoch = self.table_epoch.wrapping_add(1);
     }
 }
 

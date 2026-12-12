@@ -47,17 +47,23 @@ pub fn bin_of(cuts: &[f32], z: f32) -> usize {
     b
 }
 
-/// numpy's default (linear) quantile of sorted values.
+/// numpy's default (linear) quantile of sorted values (clamped finite so overflowed `f32` distances never produce NaN cuts).
 pub fn quantile(sorted: &[f32], q: f64) -> f32 {
     let n = sorted.len();
     if n == 0 {
         return 0.0;
     }
+    let clamp = |v: f32| if v.is_finite() { v } else if v.is_sign_negative() { -f32::MAX } else { f32::MAX };
     let pos = q * (n - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = (lo + 1).min(n - 1);
     let w = pos - lo as f64;
-    (sorted[lo] as f64 * (1.0 - w) + sorted[hi] as f64 * w) as f32
+    let (a, b) = (clamp(sorted[lo]), clamp(sorted[hi]));
+    if w == 0.0 || a == b {
+        a
+    } else {
+        (a as f64 * (1.0 - w) + b as f64 * w) as f32
+    }
 }
 
 impl Learned {

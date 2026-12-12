@@ -1084,8 +1084,7 @@ impl Index {
             let (qs, tenth) = self.scaled_with_tenth(effort_q);
             effort_used = tenth.len();
             if effort_used > 0 {
-                self.set_learned(Some(self.learn_from(&qs, &tenth)));
-                self.bump_table_epoch();
+                self.publish_learned(Some(self.learn_from(&qs, &tenth)));
             }
         }
         Ok(AdaptReport {
@@ -1224,8 +1223,7 @@ impl Index {
             qs.chunks_mut(d).for_each(normalize);
         }
         let tenth = self.tenth_distances(&qs);
-        self.set_learned(Some(self.learn_from(&qs, &tenth)));
-        self.bump_table_epoch();
+        self.publish_learned(Some(self.learn_from(&qs, &tenth)));
         Ok(())
     }
 
@@ -1248,8 +1246,7 @@ impl Index {
         } else {
             checked.iter().map(|c| c.tenth).collect()
         };
-        self.set_learned(Some(self.learn_from(&qs, &tenth)));
-        self.bump_table_epoch();
+        self.publish_learned(Some(self.learn_from(&qs, &tenth)));
         Some(checked.len())
     }
 
@@ -1372,13 +1369,14 @@ impl Index {
         };
         let mut z = 0.0;
         if self.slot_of.len() == self.n_used {
+            let record_stage1 = matches!(plan, Plan::Learned { .. }) || reads > first;
             let grow = |kth: f32| {
                 if matches!(plan, Plan::Learned { .. }) {
                     z = -kth;
                 }
                 stage_limit(z)
             };
-            if let Some(checks) = crate::search::heap_walk(&self.graph, self.start, visited, sc, list, first, reads, grow) {
+            if let Some(checks) = crate::search::heap_walk(&self.graph, self.start, visited, sc, list, first, reads, record_stage1, grow) {
                 return (checks, z);
             }
             list.reset(cap);
@@ -1617,8 +1615,11 @@ impl Index {
         if self.slot_of.is_empty() {
             if self.s.track_usage && !quiet {
                 let mut m = self.monitor();
-                m.usage.calls += 1;
-                m.usage.questions += nq as u64;
+                m.usage.calls = m.usage.calls.saturating_add(1);
+                m.usage.questions = m.usage.questions.saturating_add(nq as u64);
+                if matches!(effort, Effort::List(_)) {
+                    m.usage.fixed = m.usage.fixed.saturating_add(nq as u64);
+                }
             }
             return Ok(out);
         }
@@ -1706,6 +1707,7 @@ impl Index {
                 let x = self.store.row(slot);
                 let qn2_32 = dot(q, q);
                 let xn2_32 = dot(x, x);
+                let fast_norms = qn2_32.is_finite() && qn2_32 >= f32::MIN_POSITIVE && xn2_32.is_finite() && xn2_32 >= f32::MIN_POSITIVE;
                 let qn2 = if qn2_32.is_finite() && qn2_32 >= f32::MIN_POSITIVE {
                     qn2_32 as f64
                 } else {
@@ -1718,9 +1720,13 @@ impl Index {
                 };
                 let n = (qn2 * xn2).sqrt();
                 if n > 0.0 && n.is_finite() {
-                    let d = dot(q, x);
-                    let d64 = if d.is_finite() {
-                        d as f64
+                    let d64 = if fast_norms {
+                        let d = dot(q, x);
+                        if d.is_finite() {
+                            d as f64
+                        } else {
+                            q.iter().zip(x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>()
+                        }
                     } else {
                         q.iter().zip(x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>()
                     };
@@ -1741,9 +1747,11 @@ impl Index {
         self.monitor().usage.clone()
     }
 
-    /// Advance the effort-table epoch under the monitor lock and publish it atomically for searches.
-    pub(crate) fn bump_table_epoch(&self) {
+    /// Atomically publish a newly learned effort table and bump the table epoch under the monitor lock,
+    /// matching `save()`'s lock order (`monitor` -> `effort`) so concurrent saves never tear table vs sums/epoch.
+    pub(crate) fn publish_learned(&self, l: Option<Learned>) {
         let mut m = self.monitor();
+        self.set_learned(l);
         m.spot.bump_table_epoch();
         self.table_epoch.store(m.spot.table_epoch, Ordering::Release);
     }
@@ -1753,7 +1761,6 @@ impl Index {
         let mut m = self.monitor();
         m.usage = Usage::default();
         m.spot.reset();
-        self.table_epoch.store(m.spot.table_epoch, Ordering::Release);
     }
 
     /// Put back saved counters (used when loading).

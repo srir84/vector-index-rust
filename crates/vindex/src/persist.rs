@@ -77,11 +77,12 @@ struct R<'a> {
 
 impl<'a> R<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.at + n > self.b.len() {
+        if self.b.len().saturating_sub(self.at) < n {
             return Err(Error("meta.bin is cut short".into()));
         }
-        let s = &self.b[self.at..self.at + n];
-        self.at += n;
+        let end = self.at + n;
+        let s = &self.b[self.at..end];
+        self.at = end;
         Ok(s)
     }
     fn u32(&mut self) -> Result<u32> {
@@ -97,26 +98,27 @@ impl<'a> R<'a> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn len(&mut self, limit: usize) -> Result<usize> {
-        let n = self.u64()? as usize;
+        let raw = self.u64()?;
+        let n = usize::try_from(raw).map_err(|_| Error("meta.bin holds an impossible length".into()))?;
         if n > limit {
             return Err(Error("meta.bin holds an impossible length".into()));
         }
         Ok(n)
     }
     fn f32s(&mut self) -> Result<Vec<f32>> {
-        let n = self.len(1 << 30)?;
+        let n = self.len((self.b.len() - self.at) / 4)?;
         (0..n).map(|_| self.f32()).collect()
     }
     fn f64s(&mut self) -> Result<Vec<f64>> {
-        let n = self.len(1 << 30)?;
+        let n = self.len((self.b.len() - self.at) / 8)?;
         (0..n).map(|_| self.f64()).collect()
     }
     fn usizes(&mut self) -> Result<Vec<usize>> {
-        let n = self.len(1 << 30)?;
-        (0..n).map(|_| self.u64().map(|v| v as usize)).collect()
+        let n = self.len((self.b.len() - self.at) / 8)?;
+        (0..n).map(|_| self.u64().and_then(|v| usize::try_from(v).map_err(|_| Error("meta.bin: usize overflows platform".into())))).collect()
     }
     fn text(&mut self) -> Result<String> {
-        let n = self.len(1 << 20)?;
+        let n = self.len((self.b.len() - self.at).min(1 << 20))?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| Error("meta.bin holds text that is not UTF-8".into()))
     }
 }
@@ -153,7 +155,7 @@ pub(crate) fn safe_open_flags() -> i32 {
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        0x10000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK
+        0x8000 | 0x0800 // O_NOFOLLOW (0100000) | O_NONBLOCK (04000); 0x10000 is O_DIRECT on arm64
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -305,17 +307,32 @@ fn read_into<T: Copy>(dir: &Path, name: &str, out: &mut [T]) -> Result<()> {
     f.read_exact(buf).map_err(io)
 }
 
-/// Read a whole file of `count` plain numbers of type T, validating regular-file status and expected byte
-/// length BEFORE allocating.
+/// Reject huge sparse files (>= 16 MiB with < 1/64th allocated disk blocks) so a tiny crafted folder
+/// cannot trigger overcommit OOM kills during load while still allowing compressed filesystems.
+fn check_non_sparse(_fmeta: &fs::Metadata, _size: usize, _label: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if _size >= (16 << 20) && _fmeta.blocks().saturating_mul(512) < (_size as u64) / 64 {
+            return Err(Error(format!("{_label}: sparse file rejected")));
+        }
+    }
+    Ok(())
+}
+
+/// Read a whole file of `count` plain numbers of type T, validating regular-file status, non-sparse backing,
+/// and expected byte length BEFORE allocating.
 fn read_numbers<T: Copy + Default>(dir: &Path, name: &str, count: usize) -> Result<Vec<T>> {
     let want = count
         .checked_mul(std::mem::size_of::<T>())
         .ok_or_else(|| Error(format!("{name}: expected size overflows")))?;
     let path = dir.join(name);
-    let (mut f, size) = open_regular(&path, name)?;
+    let (mut f, fmeta) = open_regular_meta(&path, name)?;
+    let size = fmeta.len() as usize;
     if size != want {
         return Err(Error(format!("{name} has {size} bytes, expected {want}: the folder is damaged or from another index")));
     }
+    check_non_sparse(&fmeta, size, name)?;
     let mut v = Vec::new();
     v.try_reserve_exact(count).map_err(|_| Error(format!("{name}: allocation too large ({want} bytes)")))?;
     v.resize(count, T::default());
@@ -702,13 +719,7 @@ impl Index {
             if size != want {
                 return Err(Error(format!("{name} has {size} bytes, expected {want}: the folder is damaged or from another index")));
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if size >= (16 << 20) && fmeta.blocks() == 0 {
-                    return Err(Error(format!("{name}: sparse zero-block file rejected")));
-                }
-            }
+            check_non_sparse(&fmeta, size, name)?;
             Ok(())
         };
         let n_slots = n.checked_mul(slots).ok_or_else(|| Error("meta.bin: link size overflows".into()))?;
@@ -868,6 +879,12 @@ impl Index {
         if up.exists() {
             let text = read_bounded(&up, "usage.json")?;
             let mut m: MonitorIn = serde_json::from_slice(&text).map_err(|e| Error(format!("usage.json: {e}")))?;
+            if m.usage.fixed > m.usage.questions {
+                return Err(Error("usage.json: fixed question count exceeds total questions".into()));
+            }
+            if m.spot_checks.sums.len() > 10_000 {
+                return Err(Error(format!("usage.json: {} effort labels exceeds limit of 10000", m.spot_checks.sums.len())));
+            }
             if m.checked.len() > crate::audit::WINDOW {
                 return Err(Error(format!(
                     "usage.json: {} checked questions exceeds maximum window of {}",
