@@ -74,6 +74,9 @@ pub struct Estimate {
 /// The spot checks' state; it sits next to the usage counters, under the same lock.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SpotChecks {
+    /// Legacy unused field kept for v2 `usage.json` rollback compatibility.
+    #[serde(default)]
+    pub credit: f64,
     pub pick: u64,
     pub sums: BTreeMap<String, Sums>,
     /// Checks spent on spot checks.
@@ -180,11 +183,12 @@ impl SpotChecks {
         }
     }
 
-    pub fn add(&mut self, c: Checked) {
+    /// Record a checked sample; returns `true` if accepted, `false` if dropped as stale.
+    pub fn add(&mut self, c: Checked) -> bool {
         // Ignore target-calibrated samples from an older effort table epoch (concurrent audit/relearn race).
         if matches!(c.effort, Effort::Target(_)) && c.table_epoch != self.table_epoch {
             self.dropped += 1;
-            return;
+            return false;
         }
         let s = self.sums.entry(label(c.effort, c.k)).or_default();
         let a = c.correct as f64 / c.k.max(1) as f64;
@@ -197,6 +201,7 @@ impl SpotChecks {
         if self.window.len() > WINDOW {
             self.window.pop_front();
         }
+        true
     }
 
     /// Record a new effort table: bump epoch, clear target sums, drop stale pending target samples.
@@ -204,7 +209,9 @@ impl SpotChecks {
         self.table_epoch = self.table_epoch.wrapping_add(1);
         self.since_learn = 0;
         self.sums.retain(|l, _| !l.starts_with("target "));
+        let before = self.pending.len();
         self.pending.retain(|s| !matches!(s.effort, Effort::Target(_)));
+        self.dropped += (before - self.pending.len()) as u64;
     }
 
     /// One estimate per kind of search. The margin uses the spread of every question of that kind spot-checked so
@@ -214,10 +221,11 @@ impl SpotChecks {
         self.sums
             .iter()
             .map(|(l, s)| {
+                let is_target = l.starts_with("target ");
                 let seen: Vec<f64> = self
                     .window
                     .iter()
-                    .filter(|c| label(c.effort, c.k) == *l)
+                    .filter(|c| label(c.effort, c.k) == *l && (!is_target || c.table_epoch == self.table_epoch))
                     .map(|c| c.correct as f64 / c.k.max(1) as f64)
                     .collect();
                 estimate(l, s, &seen)
@@ -319,8 +327,29 @@ mod tests {
         assert!((m - 0.0173).abs() < 0.001, "margin {m}");
         // all perfect still has a margin
         let mut p = SpotChecks::default();
-        (0..50).for_each(|_| p.add(checked(10)));
+        (0..50).for_each(|_| {
+            p.add(checked(10));
+        });
         assert!(p.estimates()[0].margin.unwrap() > 0.0);
         assert_eq!(s.window.len(), 100);
+    }
+
+    #[test]
+    fn epoch_bump_isolates_estimates_and_rejects_stale_samples() {
+        let mut s = SpotChecks::default();
+        for _ in 0..10 {
+            assert!(s.add(checked(0)));
+        }
+        s.bump_table_epoch();
+        // Old-epoch target sample must be rejected and return false.
+        assert!(!s.add(checked(0)));
+        // New-epoch perfect sample must not inherit old-epoch p10 = 0.0.
+        let mut fresh = checked(10);
+        fresh.table_epoch = s.table_epoch;
+        assert!(s.add(fresh));
+        let est = &s.estimates()[0];
+        assert_eq!(est.questions, 1);
+        assert_eq!(est.accuracy, 1.0);
+        assert_eq!(est.p10, None, "old-epoch misses must not contaminate new-epoch p10");
     }
 }

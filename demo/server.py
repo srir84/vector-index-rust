@@ -106,6 +106,8 @@ def handler(demo, port):
                 if u.path == "/info":
                     return self.send(200, json.dumps(demo.info).encode(), "application/json")
                 if u.path == "/search":
+                    if self.headers.get("X-Demo") != "1":
+                        return self.send(403, b'{"error": "missing X-Demo header"}', "application/json")
                     a = parse_qs(u.query)
                     q = (a.get("q") or [""])[0].strip()[:500]
                     if not q:

@@ -435,42 +435,61 @@ pub(crate) fn heap_walk<S: Score>(
     heaps.kept.clear();
     heaps.pending.clear();
     heaps.candidates.clear();
-    let d = sc.one(start);
-    if d.is_nan() {
-        return None;
-    }
-    visited.mark(start);
-    heaps.add::<true>(start, d, first);
-    let mut checks = 1 + heaps.advance::<S, true>(g, visited, sc, first)?;
-    // Learned effort stops first with at most L1+1 entries. The runner-up
-    // of a max-heap is the larger of the root's two children.
-    let ranked = heaps.kept.as_slice();
-    let kth = if ranked.len() == crate::effort::L1 + 1 { ranked[1].max(ranked[2]) } else { ranked[0] };
-    let next = grow(heaps.items[payload_index(kth)].d);
-    if next > first {
-        heaps.activate(next);
-        checks += if reads > next {
-            heaps.advance::<S, true>(g, visited, sc, next)?
+    let res = (|| -> Option<u64> {
+        let d = sc.one(start);
+        if d.is_nan() {
+            return None;
+        }
+        visited.mark(start);
+        heaps.add::<true>(start, d, first);
+        let mut checks = 1 + heaps.advance::<S, true>(g, visited, sc, first)?;
+        // Learned effort stops stage 1 with at most L1+1 entries; find the L1-th (runner-up) without
+        // relying on BinaryHeap's internal slice layout (kept.len() <= 11 here).
+        let kth = if heaps.kept.len() == crate::effort::L1 + 1 {
+            let (mut top, mut runner_up) = (0u64, 0u64);
+            for &key in heaps.kept.iter() {
+                if key > top {
+                    runner_up = top;
+                    top = key;
+                } else if key > runner_up {
+                    runner_up = key;
+                }
+            }
+            runner_up
         } else {
-            heaps.advance::<S, false>(g, visited, sc, next)?
+            *heaps.kept.peek().unwrap()
         };
-    }
-    if reads <= next {
-        heaps.candidates.clear();
-        heaps.candidates.extend(heaps.kept.iter().copied());
-    }
-    if heaps.candidates.len() > reads {
-        heaps.candidates.select_nth_unstable(reads);
-        heaps.candidates.truncate(reads);
-    }
-    heaps.candidates.sort_unstable();
-    list.size = heaps.candidates.len();
-    list.cursor = 0;
-    for (dst, key) in list.e.iter_mut().zip(&heaps.candidates) {
-        *dst = heaps.items[payload_index(*key)];
+        let next = grow(heaps.items[payload_index(kth)].d);
+        if next > first {
+            heaps.activate(next);
+            checks += if reads > next {
+                heaps.advance::<S, true>(g, visited, sc, next)?
+            } else {
+                heaps.advance::<S, false>(g, visited, sc, next)?
+            };
+        }
+        if reads <= next {
+            heaps.candidates.clear();
+            heaps.candidates.extend(heaps.kept.iter().copied());
+        }
+        if heaps.candidates.len() > reads {
+            heaps.candidates.select_nth_unstable(reads);
+            heaps.candidates.truncate(reads);
+        }
+        heaps.candidates.sort_unstable();
+        list.size = heaps.candidates.len();
+        list.cursor = 0;
+        for (dst, key) in list.e.iter_mut().zip(&heaps.candidates) {
+            *dst = heaps.items[payload_index(*key)];
+        }
+        Some(checks)
+    })();
+    // Cap retained per-worker payload allocation after pathological equal-distance walks.
+    if heaps.items.capacity() > 16_384 && heaps.items.capacity() > list.cap.saturating_mul(8) {
+        heaps.items = Vec::new();
     }
     list.heaps = heaps;
-    Some(checks)
+    res
 }
 
 /// The answer without re-checks: the first k alive entries. Returns how many were written.

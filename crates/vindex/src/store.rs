@@ -1,6 +1,6 @@
 //! The full numbers, one row of `dim` floats per slot: in memory, or a file mapped from disk (SSD mode).
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::path::Path;
 
 use memmap2::Mmap;
@@ -28,7 +28,17 @@ impl Store {
                 "numbers file must be a regular file (not a symlink or special file)",
             ));
         }
-        let f = File::open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = crate::persist::safe_open_flags();
+            if flags != 0 {
+                opts.custom_flags(flags);
+            }
+        }
+        let f = opts.open(path)?;
         let fmeta = f.metadata()?;
         if !fmeta.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "numbers file must be a regular file"));

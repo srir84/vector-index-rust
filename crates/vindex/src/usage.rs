@@ -72,10 +72,10 @@ fn bucket(v: f64, first: f64, n: usize) -> usize {
         return 0;
     }
     let frac = bits & ((1u64 << 52) - 1);
-    // 52-bit mantissa fractions of 2^(1/4), 2^(2/4), 2^(3/4)
-    const Q1: u64 = 0x0003_06FE_0A31_B715; // 2^(1/4) - 1
-    const Q2: u64 = 0x0006_A09E_667F_3BCD; // 2^(2/4) - 1
-    const Q3: u64 = 0x000A_E89F_995A_D3AD; // 2^(3/4) - 1
+    // Smallest 52-bit mantissa fractions >= 2^(1/4) - 1, 2^(2/4) - 1, 2^(3/4) - 1
+    const Q1: u64 = 0x0003_06FE_0A31_B716; // ceil(2^(1/4) - 1)
+    const Q2: u64 = 0x0006_A09E_667F_3BCD; // ceil(2^(2/4) - 1)
+    const Q3: u64 = 0x000A_E89F_995A_D3AE; // ceil(2^(3/4) - 1)
     let sub = (frac >= Q1) as usize + (frac >= Q2) as usize + (frac >= Q3) as usize;
     ((exp as usize) * 4 + sub + 1).min(n - 1)
 }

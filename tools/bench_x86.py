@@ -201,7 +201,14 @@ def ensure_hdf5(name: str, data_dir: Path) -> Path:
                 "--retry", "5", "--retry-delay", "5", "-C", "-", "-o", str(tmp), spec["url"],
             ])
         else:
-            with urllib.request.urlopen(spec["url"], timeout=120) as resp, tmp.open("wb") as out_f:
+            class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    if not newurl.lower().startswith("https://"):
+                        raise urllib.error.URLError(f"refusing non-HTTPS redirect to {newurl}")
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+            opener = urllib.request.build_opener(_HttpsOnlyRedirect)
+            with opener.open(spec["url"], timeout=120) as resp, tmp.open("wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
         target = tmp
     else:
@@ -469,7 +476,6 @@ def bench_vindex(ds: dict[str, Any], tune: str, reps: int, threads_all: int) -> 
         if rec >= 0.965:
             break
 
-    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     # Use the faster of calibrated or interpolated if calibrated >= 0.95? No: report BOTH honestly!
     return {
@@ -600,7 +606,6 @@ def bench_hnswlib(ds: dict[str, Any], reps: int, threads_all: int) -> dict[str, 
         if rec >= 0.965:
             break
 
-    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     return {
         "tool": "hnswlib",
@@ -647,7 +652,6 @@ def bench_lorann(ds: dict[str, Any], reps: int, threads_all: int) -> dict[str, A
             qps = len(q_test) / float(np.median(ts_list))
             sweep.append({"effort": [cl, rc], "recall": rec, "qps": qps})
 
-    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     return {
         "tool": "lorann",

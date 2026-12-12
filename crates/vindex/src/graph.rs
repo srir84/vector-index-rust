@@ -28,6 +28,29 @@ impl Graph {
         }
     }
 
+    /// Fallible constructor for untrusted disk headers so impossible capacities return `None` instead of aborting.
+    pub fn try_new(capacity: usize, slots: usize) -> Option<Self> {
+        let total = capacity.checked_mul(slots)?;
+        let mut nbrs = Vec::new();
+        nbrs.try_reserve_exact(total).ok()?;
+        nbrs.resize(total, 0);
+        let mut deg = Vec::new();
+        deg.try_reserve_exact(capacity).ok()?;
+        deg.resize(capacity, 0);
+        let mut alive = Vec::new();
+        alive.try_reserve_exact(capacity).ok()?;
+        alive.resize(capacity, 0);
+        Some(Graph {
+            slots,
+            nbrs,
+            deg,
+            alive,
+            extra_at: Vec::new(),
+            extra_n: Vec::new(),
+            extra: Vec::new(),
+        })
+    }
+
     /// Build from arrays (e.g. a map exported from the prototype). Every item is alive.
     #[cfg(feature = "research")]
     pub fn from_parts(nbrs: Vec<u32>, deg: Vec<u32>, slots: usize) -> Self {

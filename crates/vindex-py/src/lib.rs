@@ -467,8 +467,8 @@ impl PyIndex {
         target: Option<f64>,
         threads: usize,
     ) -> PyResult<Py<PyAny>> {
-        if threads == 0 {
-            return Err(PyValueError::new_err("threads must be at least 1"));
+        if threads == 0 || threads > 1024 {
+            return Err(PyValueError::new_err("threads must be in 1..=1024"));
         }
         let explicit_effort = match (list_size, target) {
             (Some(l), None) => Some(::vindex::Effort::List(l)),
@@ -636,8 +636,8 @@ impl PyIndex {
         pool: usize,
         threads: usize,
     ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<u64>>)> {
-        if threads == 0 {
-            return Err(PyValueError::new_err("threads must be at least 1"));
+        if threads == 0 || threads > 1024 {
+            return Err(PyValueError::new_err("threads must be in 1..=1024"));
         }
         let (nq, cols, qv) = extract_c_2d::<f32>(py, q, "float32", "q")?;
         self.check_cols(cols, "q")?;

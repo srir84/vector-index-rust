@@ -483,9 +483,10 @@ fn second_adapt_queries_clears_stale_ood_train_queries() {
 
     let r1 = idx.adapt_queries(&ood_q).unwrap();
     assert!(r1.question_links, "OOD queries should enable question links (ratio={:?})", r1.ood_ratio);
-    // Re-adapt with exact copies of indexed items -> ratio ~ 0 -> must clear stale OOD train_q
+    // Re-adapt with exact copies of indexed items -> ratio ~ 0 -> must clear stale OOD train_q and extra links
     let r2 = idx.adapt_queries(&x[..80 * d]).unwrap();
     assert!(!r2.question_links, "in-distribution re-adaptation must clear stale OOD query links");
+    assert_eq!(r2.popular_items, 0, "in-distribution re-adaptation must clear stale OOD popular extra links");
     assert_eq!(idx.refresh_query_links().unwrap(), 0);
 }
 
@@ -502,8 +503,8 @@ fn security_bounds_reject_unbounded_settings_k_nan_disk_and_symlinks() {
     let mut idx = Index::new(d, Metric::L2, Settings { r: 6, l_build: 16, learned_effort: false, ..Settings::default() }).unwrap();
     idx.build_auto_ids(&x, None).unwrap();
 
-    // 2. Unbounded k rejected cleanly (no OOM abort / panic).
-    assert!(idx.search(&x[..d], 1 << 40, Effort::List(10)).is_err());
+    // 2. Unbounded k rejected cleanly (no OOM abort / panic; 32-bit safe constant).
+    assert!(idx.search(&x[..d], 200_000, Effort::List(10)).is_err());
     assert!(idx.search(&x[..d], 100_001, Effort::List(10)).is_err());
 
     // 3. Crafted meta.bin with huge l_build rejected on load.
@@ -548,13 +549,16 @@ fn implicit_state_all_deleted_search_and_effort_epoch_isolation() {
     .unwrap();
     idx.build_auto_ids(&x, Some(&tq)).unwrap();
 
-    // Queue target samples, then re-calibrate effort table -> stale pending samples must be dropped.
+    // Queue target samples, then re-calibrate effort table -> stale pending samples must be dropped and counted.
     let _ = idx.search(&tq[..10 * d], 5, Effort::Target(0.95)).unwrap();
-    assert!(idx.spot_report().pending > 0);
+    let queued = idx.spot_report().pending as u64;
+    assert!(queued > 0);
+    let dropped_before = idx.spot_report().dropped;
     idx.learn_effort(&tq).unwrap();
     assert_eq!(idx.spot_report().pending, 0, "learn_effort must drop stale pending target samples");
+    assert!(idx.spot_report().dropped >= dropped_before + queued, "dropped pending target samples must be counted");
 
-    // Heavy churn must trigger stale-effort diagnostic note.
+    // Heavy churn must trigger stale-effort diagnostic note, and that staleness must survive save/load.
     for i in 0..100u64 {
         idx.update(i, &random_data(1, d, 1000 + i)).unwrap();
     }
@@ -563,12 +567,36 @@ fn implicit_state_all_deleted_search_and_effort_epoch_isolation() {
         notes.iter().any(|s| s.what.contains("effort table may be stale")),
         "expected stale effort diagnostic after heavy churn, got: {notes:?}"
     );
+    let dir = tmp_dir("effort-gen-roundtrip");
+    idx.save(&dir).unwrap();
+    let reloaded = Index::load(&dir, Numbers::Ram).unwrap();
+    assert!(
+        reloaded.diagnostics().iter().any(|s| s.what.contains("effort table may be stale")),
+        "stale effort_gen must persist across save/load"
+    );
+    reloaded.learn_effort(&tq).unwrap();
+    reloaded.save(&dir).unwrap();
+    let fresh = Index::load(&dir, Numbers::Ram).unwrap();
+    assert!(
+        !fresh.diagnostics().iter().any(|s| s.what.contains("effort table may be stale")),
+        "re-calibrated effort_gen must clear stale warning after save/load"
+    );
+    let _ = fs::remove_dir_all(&dir);
 
-    // Deleting all items and searching must return -1 cleanly and NOT poison audit with 0% recall.
+    // Enqueue a sample while alive, then delete ALL items -> audit() must drop it rather than record 0% recall.
+    let _ = idx.search(&tq[..d], 5, Effort::List(10)).unwrap();
+    let pending_before_del = idx.spot_report().pending;
     for i in 0..n as u64 {
         idx.delete(i).unwrap();
     }
+    let rep_after_del = idx.audit();
+    assert_eq!(rep_after_del.pending, 0);
+    assert!(rep_after_del.dropped >= pending_before_del as u64);
+
+    // Searching an all-deleted index must return -1 cleanly, record usage, and NOT enqueue audit samples.
+    let calls_before = idx.usage().calls;
     let out = idx.search(&tq[..d], 5, Effort::List(10)).unwrap();
     assert_eq!(out.ids, vec![-1; 5]);
+    assert_eq!(idx.usage().calls, calls_before + 1, "all-deleted search should still record usage calls");
     assert_eq!(idx.spot_report().pending, 0, "searching an all-deleted index must not enqueue bogus audit samples");
 }

@@ -131,16 +131,29 @@ def download(name, report):
     sizes = re.findall(r"(?im)^content-length:\s*(\d+)", head)
     total = int(sizes[-1]) if sizes else 0
     err_log = path.with_suffix(".err")
-    with open(err_log, "w+") as ef:
-        p = subprocess.Popen(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o", str(part), url],
-                             stderr=ef, text=True)
-        while p.poll() is None:
-            report({"phase": "downloading", "step": f"{name}.hdf5",
-                    "done": part.stat().st_size if part.exists() else 0, "total": total})
-            time.sleep(0.25)
-        ef.seek(0)
-        err_text = ef.read().strip()
-    err_log.unlink(missing_ok=True)
+    p = None
+    try:
+        with open(err_log, "w+") as ef:
+            p = subprocess.Popen(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o", str(part), url],
+                                 stderr=ef, text=True)
+            while p.poll() is None:
+                report({"phase": "downloading", "step": f"{name}.hdf5",
+                        "done": part.stat().st_size if part.exists() else 0, "total": total})
+                time.sleep(0.25)
+            ef.seek(0)
+            err_text = ef.read().strip()
+    except BaseException:
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        part.unlink(missing_ok=True)
+        raise
+    finally:
+        err_log.unlink(missing_ok=True)
     if p.returncode != 0:
         part.unlink(missing_ok=True)
         raise RuntimeError(f"download failed: {err_text}")

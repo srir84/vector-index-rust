@@ -140,9 +140,9 @@ class Job:
         with self.lock:
             if self.now and self.now["state"] == "running":
                 raise RuntimeError(f"busy: {self.now['kind']} {self.now['name']} is running")
-            self.now = {"kind": kind, "name": name, "state": "running", "started": time.time(),
-                        "progress": {}, "result": None, "error": None}
-        job = self.now
+            job = {"kind": kind, "name": name, "state": "running", "started": time.time(),
+                   "progress": {}, "result": None, "error": None}
+            self.now = job
 
         def report(p):
             with self.lock:
@@ -154,13 +154,13 @@ class Job:
                 with self.lock:
                     job["result"] = res
                     job["state"] = "done"
+                    job["ended"] = time.time()
             except Exception as e:   # shown on the page
                 traceback.print_exc()
                 with self.lock:
                     job["error"] = str(e)
                     job["state"] = "failed"
-            with self.lock:
-                job["ended"] = time.time()
+                    job["ended"] = time.time()
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -231,11 +231,14 @@ def handler(job, port):
                 if size < 0 or size > 10_000:
                     raise ValueError("invalid Content-Length")
                 body = json.loads(self.rfile.read(size) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
                 name = lab.check_name(body.get("name"))
                 if u.path == "/api/download":
                     job.start("download", name, lab.download)
                 elif u.path == "/api/build":
-                    threads = int(body["threads"]) if body.get("threads") else None
+                    raw_threads = body.get("threads")
+                    threads = int(raw_threads) if raw_threads is not None else None
                     if threads is not None and not (1 <= threads <= max_threads):
                         raise ValueError(f"threads must be in 1..={max_threads}")
                     job.start("build", name, lab.build, threads=threads)
@@ -244,7 +247,8 @@ def handler(job, port):
                     sizes = [int(s) for s in body.get("list_sizes", [])][:8]
                     if any(s < 1 or s > 10_000 for s in sizes):
                         raise ValueError("list_sizes entries must be in 1..=10000")
-                    threads = int(body.get("threads") or 1)
+                    raw_threads = body.get("threads")
+                    threads = 1 if raw_threads is None else int(raw_threads)
                     if not (1 <= threads <= max_threads):
                         raise ValueError(f"threads must be in 1..={max_threads}")
                     job.start("search", name, lab.search, targets=targets, list_sizes=sizes, threads=threads)

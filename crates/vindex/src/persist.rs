@@ -140,14 +140,57 @@ struct Staged<'a> {
 /// Cap metadata/JSON files at 16 MiB so a symlink to `/dev/zero` or crafted file cannot OOM `load`.
 const MAX_META_BYTES: u64 = 16 << 20;
 
-/// Open a regular file without following symlinks (prevents symlink exfiltration & `/dev/zero` DoS),
-/// returning both the opened handle and its verified byte size from the same descriptor.
-fn open_regular(path: &Path, label: &str) -> Result<(fs::File, usize)> {
+/// Platform flags for atomic symlink/FIFO-safe read-only opens (`O_NOFOLLOW | O_NONBLOCK`).
+#[cfg(unix)]
+pub(crate) fn safe_open_flags() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 | 0x0004 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        0x20000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        0x10000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        0
+    }
+}
+
+/// Fallible allocation for untrusted disk headers so impossible sizes return `Err` instead of aborting.
+fn try_vec_zeroed<T: Copy>(len: usize, zero: T, label: &str) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| Error(format!("{label}: allocation too large ({len} items)")))?;
+    v.resize(len, zero);
+    Ok(v)
+}
+
+/// Open a regular file without following symlinks or blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK`),
+/// returning both the opened handle and its verified metadata from the same descriptor.
+fn open_regular_meta(path: &Path, label: &str) -> Result<(fs::File, fs::Metadata)> {
     let lmeta = fs::symlink_metadata(path).map_err(|e| Error(format!("{label}: {e}")))?;
     if !lmeta.file_type().is_file() {
         return Err(Error(format!("{label}: must be a regular file (not a symlink or special file)")));
     }
-    let f = fs::File::open(path).map_err(|e| Error(format!("{label}: {e}")))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = safe_open_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    let f = opts.open(path).map_err(|e| Error(format!("{label}: {e}")))?;
     let fmeta = f.metadata().map_err(|e| Error(format!("{label}: {e}")))?;
     if !fmeta.is_file() {
         return Err(Error(format!("{label}: must be a regular file")));
@@ -159,6 +202,11 @@ fn open_regular(path: &Path, label: &str) -> Result<(fs::File, usize)> {
             return Err(Error(format!("{label}: file changed while opening")));
         }
     }
+    Ok((f, fmeta))
+}
+
+fn open_regular(path: &Path, label: &str) -> Result<(fs::File, usize)> {
+    let (f, fmeta) = open_regular_meta(path, label)?;
     Ok((f, fmeta.len() as usize))
 }
 
@@ -196,7 +244,6 @@ impl<'a> Staged<'a> {
     }
 
     fn write(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
-        self.names.push(name);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -205,6 +252,8 @@ impl<'a> Staged<'a> {
             opts.mode(0o600);
         }
         let mut f = opts.open(self.tmp(name)).map_err(io)?;
+        // Register for cleanup only after `create_new` succeeds so a collision never deletes another file.
+        self.names.push(name);
         f.write_all(bytes).map_err(io)?;
         f.sync_all().map_err(io)
     }
@@ -304,6 +353,8 @@ struct CheckedRec {
     tenth: f32,
     #[serde(default)]
     generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    table_epoch: Option<u64>,
 }
 
 fn metric_code(m: Metric) -> u32 {
@@ -420,7 +471,47 @@ impl Index {
             }
             None => w.u32(0),
         }
-        match self.learned().as_deref() {
+        // Snapshot monitor + learned effort together so a concurrent `relearn_effort` cannot tear `meta.bin` vs `usage.json`.
+        let (learned_snap, effort_gen_snap, usage, checked_q) = {
+            let m = self.monitor();
+            let learned_snap = self.learned();
+            let effort_gen_snap = self.effort_gen.load(std::sync::atomic::Ordering::Acquire);
+            // a question checked on an empty index or with a non-finite target is not worth keeping
+            let kept: Vec<&crate::audit::Checked> = m
+                .spot
+                .window
+                .iter()
+                .filter(|c| {
+                    c.kth.is_finite()
+                        && c.tenth.is_finite()
+                        && !matches!(c.effort, Effort::Target(t) if !t.is_finite())
+                })
+                .collect();
+            let checked = kept
+                .iter()
+                .map(|c| {
+                    let (target, list) = match c.effort {
+                        Effort::Target(t) => (Some(t), None),
+                        Effort::List(l) => (None, Some(l)),
+                    };
+                    CheckedRec {
+                        target,
+                        list,
+                        k: c.k,
+                        correct: c.correct,
+                        kth: c.kth,
+                        tenth: c.tenth,
+                        generation: c.generation,
+                        table_epoch: Some(c.table_epoch),
+                    }
+                })
+                .collect();
+            let q: Vec<f32> = kept.iter().flat_map(|c| c.q.iter().copied()).collect();
+            let json = serde_json::to_vec_pretty(&MonitorOut { usage: &m.usage, spot_checks: &m.spot, checked })
+                .map_err(|e| Error(format!("usage.json: {e}")))?;
+            (learned_snap, effort_gen_snap, json, q)
+        };
+        match learned_snap.as_deref() {
             Some(e) => {
                 w.u32(1);
                 w.f32s(&e.cuts);
@@ -461,9 +552,8 @@ impl Index {
         if self.generation != self.changes {
             extras.push(("generation", self.generation.to_string()));
         }
-        let eg = self.effort_gen.load(std::sync::atomic::Ordering::Relaxed);
-        if self.has_learned_effort() && eg != self.generation {
-            extras.push(("effort_gen", eg.to_string()));
+        if learned_snap.is_some() && effort_gen_snap != self.generation {
+            extras.push(("effort_gen", effort_gen_snap.to_string()));
         }
         {
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -506,35 +596,6 @@ impl Index {
             st.remove("extra_n.u8");
             st.remove("extra.u32");
         }
-        // the usage stats and the spot checks' counts, readable as they are
-        let (usage, checked_q) = {
-            let m = self.monitor();
-            // a question checked on an empty index or with a non-finite target is not worth keeping
-            let kept: Vec<&crate::audit::Checked> = m
-                .spot
-                .window
-                .iter()
-                .filter(|c| {
-                    c.kth.is_finite()
-                        && c.tenth.is_finite()
-                        && !matches!(c.effort, Effort::Target(t) if !t.is_finite())
-                })
-                .collect();
-            let checked = kept
-                .iter()
-                .map(|c| {
-                    let (target, list) = match c.effort {
-                        Effort::Target(t) => (Some(t), None),
-                        Effort::List(l) => (None, Some(l)),
-                    };
-                    CheckedRec { target, list, k: c.k, correct: c.correct, kth: c.kth, tenth: c.tenth, generation: c.generation }
-                })
-                .collect();
-            let q: Vec<f32> = kept.iter().flat_map(|c| c.q.iter().copied()).collect();
-            let json = serde_json::to_vec_pretty(&MonitorOut { usage: &m.usage, spot_checks: &m.spot, checked })
-                .map_err(|e| Error(format!("usage.json: {e}")))?;
-            (json, q)
-        };
         st.write("usage.json", &usage)?;
         if let Some(t) = &self.tuning {
             let json = serde_json::to_vec_pretty(t).map_err(|e| Error(format!("tuning.json: {e}")))?;
@@ -633,12 +694,20 @@ impl Index {
                 return Err(Error("meta.bin: learned effort table is damaged".into()));
             }
         }
-        // Check expected array file sizes (and regular-file status) before allocating from untrusted headers.
+        // Check expected array file sizes (and regular-file / non-sparse status) before allocating from untrusted headers.
         let check_size = |name: &str, count: usize, elem: usize| -> Result<()> {
             let want = count.checked_mul(elem).ok_or_else(|| Error(format!("meta.bin: {name} size overflows")))?;
-            let (_, size) = open_regular(&dir.join(name), name)?;
+            let (_, fmeta) = open_regular_meta(&dir.join(name), name)?;
+            let size = fmeta.len() as usize;
             if size != want {
                 return Err(Error(format!("{name} has {size} bytes, expected {want}: the folder is damaged or from another index")));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if size >= (16 << 20) && fmeta.blocks() == 0 {
+                    return Err(Error(format!("{name}: sparse zero-block file rejected")));
+                }
             }
             Ok(())
         };
@@ -654,7 +723,7 @@ impl Index {
         if cap.checked_mul(slots).is_none() || cap.checked_mul(d).is_none() {
             return Err(Error("meta.bin: capacity overflows".into()));
         }
-        let mut graph = Graph::new(cap, slots);
+        let mut graph = Graph::try_new(cap, slots).ok_or_else(|| Error("meta.bin: graph allocation too large".into()))?;
         read_into(dir, "links.u32", &mut graph.nbrs[..n * slots])?;
         read_into(dir, "degree.u32", &mut graph.deg[..n])?;
         read_into(dir, "alive.u8", &mut graph.alive[..n])?;
@@ -682,9 +751,10 @@ impl Index {
             }
             graph.set_extra(&lists);
         }
-        let mut ext = vec![NO_ID; cap];
+        let mut ext = try_vec_zeroed(cap, NO_ID, "ids.u64")?;
         read_into(dir, "ids.u64", &mut ext[..n])?;
-        let mut slot_of = HashMap::with_capacity(n);
+        let mut slot_of = HashMap::new();
+        slot_of.try_reserve(n).map_err(|_| Error("ids.u64: slot map allocation too large".into()))?;
         for u in 0..n {
             if graph.alive[u] != 0 {
                 if ext[u] == NO_ID || ext[u] > i64::MAX as u64 {
@@ -704,7 +774,7 @@ impl Index {
         }
         let store = match numbers {
             Numbers::Ram => {
-                let mut data = vec![0f32; cap * d];
+                let mut data = try_vec_zeroed(cap * d, 0f32, "numbers.f32")?;
                 read_into(dir, "numbers.f32", &mut data[..n * d])?;
                 crate::index::check_finite(&data[..n * d], "numbers.f32")?;
                 Store::Ram { dim: d, data }
@@ -729,10 +799,11 @@ impl Index {
                 let rb = Codes::row_bytes_for(d, s.code_bits);
                 check_size("codes.u8", n.checked_mul(rb).ok_or_else(|| Error("meta.bin: codes size overflows".into()))?, 1)?;
                 let cap_bytes = cap.checked_mul(rb).ok_or_else(|| Error("meta.bin: codes capacity overflows".into()))?;
-                let mut c = Codes { dim: d, metric, low, step, data: vec![0; cap_bytes], norm2: Vec::new(), qbits: 32, bits: s.code_bits };
+                let cdata = try_vec_zeroed(cap_bytes, 0u8, "codes.u8")?;
+                let mut c = Codes { dim: d, metric, low, step, data: cdata, norm2: Vec::new(), qbits: 32, bits: s.code_bits };
                 read_into(dir, "codes.u8", &mut c.data[..n * rb])?;
                 if metric == Metric::L2 {
-                    c.norm2 = vec![0.0; cap];
+                    c.norm2 = try_vec_zeroed(cap, 0.0f64, "codes norm2")?;
                     for u in 0..n {
                         c.recompute_norm2(u);
                     }
@@ -797,10 +868,17 @@ impl Index {
         if up.exists() {
             let text = read_bounded(&up, "usage.json")?;
             let mut m: MonitorIn = serde_json::from_slice(&text).map_err(|e| Error(format!("usage.json: {e}")))?;
+            if m.checked.len() > crate::audit::WINDOW {
+                return Err(Error(format!(
+                    "usage.json: {} checked questions exceeds maximum window of {}",
+                    m.checked.len(),
+                    crate::audit::WINDOW
+                )));
+            }
             let q_count = m.checked.len().checked_mul(d).ok_or_else(|| Error("usage.json: checked_q size overflows".into()))?;
             let q: Vec<f32> = read_numbers(dir, "checked_q.f32", q_count)?;
             crate::index::check_finite(&q, "checked_q.f32")?;
-            let epoch = m.spot_checks.table_epoch;
+            let default_epoch = m.spot_checks.table_epoch;
             for (rec, row) in m.checked.iter().zip(q.chunks_exact(d)) {
                 let effort = match (rec.target, rec.list) {
                     (Some(t), None) => Effort::Target(t),
@@ -815,7 +893,7 @@ impl Index {
                     kth: rec.kth,
                     tenth: rec.tenth,
                     generation: rec.generation,
-                    table_epoch: epoch,
+                    table_epoch: rec.table_epoch.unwrap_or(default_epoch),
                 });
             }
             idx.set_monitor(m.usage, m.spot_checks);
