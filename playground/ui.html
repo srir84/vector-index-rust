@@ -155,7 +155,9 @@ const secs = (s) => (s >= 90 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} 
 let sel = null, sets = [], polling = false, steps = [], lastKey = null;
 
 async function api(path, body) {
-  const opt = body ? { method: "POST", headers: { "Content-Type": "application/json", "X-Playground": "1" }, body: JSON.stringify(body) } : {};
+  const opt = body
+    ? { method: "POST", headers: { "Content-Type": "application/json", "X-Playground": "1" }, body: JSON.stringify(body) }
+    : { headers: { "X-Playground": "1" } };
   const r = await fetch(path, opt);
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
@@ -203,6 +205,7 @@ async function select(name) {
   for (const tr of $("datasets").tBodies[0].rows) tr.className = tr.cells[0].textContent === name ? "sel" : "";
   showSel();
   const info = await api(`/api/info?name=${encodeURIComponent(name)}`);
+  if (sel !== name) return;
   showBuild(info.build);
   showSearch(info.search);
   $("q-card").hidden = !info.build;

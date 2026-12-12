@@ -20,12 +20,14 @@ pub struct LinkScratch {
 /// then prune the opened items (other than itself, alive only) to at most `r`. Returns the checks made.
 pub fn out_links_one(g: &Graph, sp: &BuildSpace, start: u32, u: u32, l: usize, r: usize, alpha: f32, s: &mut LinkScratch, out: &mut Vec<u32>) -> u64 {
     let v = sp.row(u);
-    s.search.visited.begin(g.capacity());
-    s.search.list.reset(l + 1);
+    let cap = g.capacity();
+    let eff_l = l.min(cap.max(1));
+    s.search.visited.begin(cap);
+    s.search.list.reset(eff_l.saturating_add(1));
     s.search.pool.clear();
     let mut sc = BuildScore { sp: *sp, v };
     let c0 = seed(g, &mut s.search.list, &mut s.search.visited, &[start], &mut sc);
-    let (c1, _) = walk(g, &mut s.search.list, &mut s.search.visited, &mut sc, l + 1, Some((&mut s.search.pool, 4 * l + 64)));
+    let (c1, _) = walk(g, &mut s.search.list, &mut s.search.visited, &mut sc, eff_l.saturating_add(1), Some((&mut s.search.pool, eff_l.saturating_mul(4).saturating_add(64))));
     s.cand.clear();
     for &w in &s.search.pool {
         if w == u || !g.is_alive(w as usize) {

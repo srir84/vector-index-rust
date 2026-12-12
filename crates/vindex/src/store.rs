@@ -1,6 +1,6 @@
 //! The full numbers, one row of `dim` floats per slot: in memory, or a file mapped from disk (SSD mode).
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::path::Path;
 
 use memmap2::Mmap;
@@ -19,9 +19,43 @@ impl Store {
     }
 
     /// Map `path` (written by `persist`) read-only. Rows must be complete.
+    /// Rejects symlinks and non-regular files (such as `/dev/zero` or FIFOs) before mapping.
     pub fn mapped(path: &Path, dim: usize) -> std::io::Result<Self> {
-        let f = File::open(path)?;
+        let lmeta = std::fs::symlink_metadata(path)?;
+        if !lmeta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "numbers file must be a regular file (not a symlink or special file)",
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = crate::persist::safe_open_flags();
+            if flags != 0 {
+                opts.custom_flags(flags);
+            }
+        }
+        let f = opts.open(path)?;
+        let fmeta = f.metadata()?;
+        if !fmeta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "numbers file must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "numbers file changed while opening",
+                ));
+            }
+        }
         // SAFETY: the file is only read, and nothing in this process writes it while mapped.
+        // Callers hosting untrusted tenants should copy into a service-owned read-only directory
+        // or load with `Numbers::Ram` to prevent external truncation SIGBUS.
         let map = unsafe { Mmap::map(&f)? };
         let bytes = map.len();
         if dim == 0 || bytes % (dim * 4) != 0 {

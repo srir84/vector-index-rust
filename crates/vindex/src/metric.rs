@@ -166,7 +166,9 @@ unsafe fn avx512f_dot_or_l2_n<const N: usize, const SQ: bool>(
         }
     }
     for r in 0..N {
-        let v8 = _mm256_add_ps(_mm512_castps512_ps256(acc[r]), _mm512_extractf32x8_ps::<1>(acc[r]));
+        // Use pure AVX-512F `extractf64x4` instead of `extractf32x8` (which requires AVX-512DQ).
+        let hi8 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(acc[r])));
+        let v8 = _mm256_add_ps(_mm512_castps512_ps256(acc[r]), hi8);
         let v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps::<1>(v8));
         let v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
         let mut s = _mm_cvtss_f32(_mm_add_ss(v2, _mm_shuffle_ps::<1>(v2, v2)));

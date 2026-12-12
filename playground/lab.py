@@ -126,16 +126,37 @@ def download(name, report):
     part = path.with_suffix(".part")
     url = VIBE + name + ".hdf5"
     # macOS's curl, not urllib: python.org's Python trusts no HTTPS certificate until its own installer step is run
-    head = subprocess.run(["curl", "-sIL", url], capture_output=True, text=True, timeout=60).stdout
+    head = subprocess.run(["curl", "-sIL", "--proto", "=https", "--proto-redir", "=https", url],
+                          capture_output=True, text=True, timeout=60).stdout
     sizes = re.findall(r"(?im)^content-length:\s*(\d+)", head)
     total = int(sizes[-1]) if sizes else 0
-    p = subprocess.Popen(["curl", "-fsSL", "-o", str(part), url], stderr=subprocess.PIPE, text=True)
-    while p.poll() is None:
-        report({"phase": "downloading", "step": f"{name}.hdf5",
-                "done": part.stat().st_size if part.exists() else 0, "total": total})
-        time.sleep(0.25)
+    err_log = path.with_suffix(".err")
+    p = None
+    try:
+        with open(err_log, "w+") as ef:
+            p = subprocess.Popen(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o", str(part), url],
+                                 stderr=ef, text=True)
+            while p.poll() is None:
+                report({"phase": "downloading", "step": f"{name}.hdf5",
+                        "done": part.stat().st_size if part.exists() else 0, "total": total})
+                time.sleep(0.25)
+            ef.seek(0)
+            err_text = ef.read().strip()
+    except BaseException:
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        part.unlink(missing_ok=True)
+        raise
+    finally:
+        err_log.unlink(missing_ok=True)
     if p.returncode != 0:
-        raise RuntimeError(f"download failed: {p.stderr.read().strip()}")
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"download failed: {err_text}")
     part.rename(path)
     return {"file": str(path), "bytes": path.stat().st_size}
 
@@ -189,25 +210,27 @@ def build(name, report, threads=None, sample_questions=SAMPLE_QUESTIONS, metric=
     """
     import vindex
     f = _open(name)
-    report({"phase": "reading the file", "step": "", "done": 0, "total": 0})
-    metric = _metric(f, metric)
-    items = f["train"][:].astype(np.float32, copy=False)
-    n, dim = items.shape
-    rng = np.random.default_rng(0)
-    if "learn" in f:
-        pick = rng.choice(len(f["learn"]), min(sample_questions, len(f["learn"])), replace=False)
-        train_q = _read_rows(f["learn"], pick)
-        sample_rows = np.zeros(0, dtype=np.int64)
-        sample_source = f"{len(train_q):,} of the file's own sample questions"
-    else:
-        sample_rows = rng.choice(n, min(sample_questions, n // 10), replace=False)
-        train_q = items[sample_rows]
-        sample_source = f"{len(sample_rows):,} items set aside"
-    test_rows = np.zeros(0, dtype=np.int64)
-    if "test" not in f:
-        rest = np.setdiff1d(np.arange(n), sample_rows)
-        test_rows = rng.choice(rest, min(TEST_QUESTIONS, len(rest) // 10), replace=False)
-    f.close()
+    try:
+        report({"phase": "reading the file", "step": "", "done": 0, "total": 0})
+        metric = _metric(f, metric)
+        items = f["train"][:].astype(np.float32, copy=False)
+        n, dim = items.shape
+        rng = np.random.default_rng(0)
+        if "learn" in f:
+            pick = rng.choice(len(f["learn"]), min(sample_questions, len(f["learn"])), replace=False)
+            train_q = _read_rows(f["learn"], pick)
+            sample_rows = np.zeros(0, dtype=np.int64)
+            sample_source = f"{len(train_q):,} of the file's own sample questions"
+        else:
+            sample_rows = rng.choice(n, min(sample_questions, n // 10), replace=False)
+            train_q = items[sample_rows]
+            sample_source = f"{len(sample_rows):,} items set aside"
+        test_rows = np.zeros(0, dtype=np.int64)
+        if "test" not in f:
+            rest = np.setdiff1d(np.arange(n), sample_rows)
+            test_rows = rng.choice(rest, min(TEST_QUESTIONS, len(rest) // 10), replace=False)
+    finally:
+        f.close()
     keep = np.ones(n, dtype=bool)
     keep[sample_rows] = False
     keep[test_rows] = False

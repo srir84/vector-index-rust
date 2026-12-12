@@ -14,6 +14,14 @@ const SHORT: usize = 256;
 /// Start loading the memory that holds `bytes` bytes from `ptr`.
 #[inline(always)]
 pub fn prefetch_bytes(ptr: *const u8, bytes: usize) {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    if bytes == LINE {
+        prefetch_line(ptr);
+        if (ptr as usize) & (LINE - 1) != 0 {
+            prefetch_line(ptr.wrapping_add(LINE - 1));
+        }
+        return;
+    }
     if bytes <= SHORT {
         let mut off = 0;
         while off < bytes {

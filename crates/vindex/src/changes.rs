@@ -29,12 +29,14 @@ pub fn delete_repair(
     ls: &mut LinkScratch,
 ) -> u64 {
     let v = sp.row(u);
-    ls.search.visited.begin(g.capacity());
-    ls.search.list.reset(l + 1);
+    let cap = g.capacity();
+    let eff_l = l.min(cap.max(1));
+    ls.search.visited.begin(cap);
+    ls.search.list.reset(eff_l.saturating_add(1));
     ls.search.pool.clear();
     let mut sc = BuildScore { sp: *sp, v };
     let mut checks = seed(g, &mut ls.search.list, &mut ls.search.visited, &[start], &mut sc);
-    checks += walk(g, &mut ls.search.list, &mut ls.search.visited, &mut sc, l + 1, Some((&mut ls.search.pool, 4 * l + 64))).0;
+    checks += walk(g, &mut ls.search.list, &mut ls.search.visited, &mut sc, eff_l.saturating_add(1), Some((&mut ls.search.pool, eff_l.saturating_mul(4).saturating_add(64)))).0;
     g.alive[u as usize] = 0;
     let ud: Vec<u32> = g.links(u as usize).to_vec();
     let pool = std::mem::take(&mut ls.search.pool);

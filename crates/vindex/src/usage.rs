@@ -55,11 +55,29 @@ impl Default for Usage {
 }
 
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(v >= first)` is also true for NaN, on purpose
+#[inline]
 fn bucket(v: f64, first: f64, n: usize) -> usize {
     if !(v >= first) {
         return 0; // below the first edge, zero, or not a number
     }
-    (((v / first).log2() * STEPS) as usize + 1).min(n - 1)
+    let ratio = v / first;
+    if !ratio.is_finite() {
+        return n - 1;
+    }
+    // Exact quarter-octave bucket via IEEE-754 exponent + mantissa thresholds for 2^(1/4), 2^(2/4), 2^(3/4)
+    // (avoids calling libm `log2` twice per query while matching `((ratio).log2() * 4.0) as usize + 1`).
+    let bits = ratio.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    if exp < 0 {
+        return 0;
+    }
+    let frac = bits & ((1u64 << 52) - 1);
+    // Smallest 52-bit mantissa fractions >= 2^(1/4) - 1, 2^(2/4) - 1, 2^(3/4) - 1
+    const Q1: u64 = 0x0003_06FE_0A31_B716; // ceil(2^(1/4) - 1)
+    const Q2: u64 = 0x0006_A09E_667F_3BCD; // ceil(2^(2/4) - 1)
+    const Q3: u64 = 0x000A_E89F_995A_D3AE; // ceil(2^(3/4) - 1)
+    let sub = (frac >= Q1) as usize + (frac >= Q2) as usize + (frac >= Q3) as usize;
+    ((exp as usize) * 4 + sub + 1).min(n - 1)
 }
 
 /// The value below which a share `q` of the counts lies, reading the histogram as even on a log scale inside
@@ -106,21 +124,21 @@ impl Usage {
     }
 
     pub fn merge(&mut self, o: &Usage) {
-        self.calls += o.calls;
-        self.questions += o.questions;
-        self.checks += o.checks;
-        self.rechecks += o.rechecks;
-        self.nanos += o.nanos;
-        self.fixed += o.fixed;
-        self.bins.iter_mut().zip(&o.bins).for_each(|(a, b)| *a += b);
-        self.time.iter_mut().zip(&o.time).for_each(|(a, b)| *a += b);
-        self.gap.iter_mut().zip(&o.gap).for_each(|(a, b)| *a += b);
+        self.calls = self.calls.saturating_add(o.calls);
+        self.questions = self.questions.saturating_add(o.questions);
+        self.checks = self.checks.saturating_add(o.checks);
+        self.rechecks = self.rechecks.saturating_add(o.rechecks);
+        self.nanos = self.nanos.saturating_add(o.nanos);
+        self.fixed = self.fixed.saturating_add(o.fixed);
+        self.bins.iter_mut().zip(&o.bins).for_each(|(a, b)| *a = a.saturating_add(*b));
+        self.time.iter_mut().zip(&o.time).for_each(|(a, b)| *a = a.saturating_add(*b));
+        self.gap.iter_mut().zip(&o.gap).for_each(|(a, b)| *a = a.saturating_add(*b));
     }
 
     /// The numbers worth reading. `item_gap` is the items' own median angle distance to their nearest other item.
     pub fn report(&self, item_gap: Option<f32>) -> UsageReport {
         let q = self.questions.max(1) as f64;
-        let learned = self.questions - self.fixed;
+        let learned = self.questions.saturating_sub(self.fixed);
         let hardness: Vec<f64> = self.bins.iter().map(|&b| b as f64 / learned.max(1) as f64).collect();
         let median_gap = quantile(&self.gap, GAP_FIRST, 0.5);
         UsageReport {

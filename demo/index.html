@@ -120,7 +120,7 @@ footer p { margin: 0; }
   const run = async q => {
     $('#status').textContent = 'Searching…';
     try {
-      const r = await fetch(`/search?q=${encodeURIComponent(q)}`);
+      const r = await fetch(`/search?q=${encodeURIComponent(q)}`, { headers: { 'X-Demo': '1' } });
       if (!r.ok) throw new Error((await r.json()).error || r.statusText);
       show(await r.json());
     } catch (e) { $('#status').textContent = `Search failed: ${e.message}. Is demo/server.py running?`; }

@@ -26,6 +26,7 @@ pub struct Sample {
     pub effort: Effort,
     pub found: Vec<i64>,
     pub generation: u64,
+    pub table_epoch: u64,
 }
 
 /// A spot-checked question.
@@ -39,8 +40,10 @@ pub struct Checked {
     /// The true k-th and 10th distances.
     pub kth: f32,
     pub tenth: f32,
-    /// Index mutation generation when this ground truth was computed.
+    /// Index mutation generation when this sample was searched.
     pub generation: u64,
+    /// Effort table epoch active when this sample was searched.
+    pub table_epoch: u64,
 }
 
 /// Sums for one kind of search (a target or a list size).
@@ -71,16 +74,22 @@ pub struct Estimate {
 /// The spot checks' state; it sits next to the usage counters, under the same lock.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SpotChecks {
+    /// Legacy unused field kept for v2 `usage.json` rollback compatibility.
+    #[serde(default)]
     pub credit: f64,
     pub pick: u64,
     pub sums: BTreeMap<String, Sums>,
     /// Checks spent on spot checks.
     pub checks: u64,
-    /// Questions not kept because the waiting list was full.
+    /// Questions not kept because the waiting list was full or stale.
     pub dropped: u64,
     /// Questions checked since the effort table was last learned.
     #[serde(default)]
     pub since_learn: u64,
+    /// Monotonic epoch bumped whenever the learned effort table changes; prevents concurrent searches
+    /// or audits from contaminating a newly learned table's accuracy estimates.
+    #[serde(default)]
+    pub table_epoch: u64,
     /// Lagged average checks per query from prior calls, used for unbiased per-query Bernoulli sampling.
     #[serde(default)]
     pub avg_checks: f64,
@@ -118,11 +127,15 @@ impl SpotChecks {
     /// never oversampled on singleton or small-batch calls.
     #[allow(clippy::too_many_arguments)]
     pub fn offer(&mut self, budget: f64, checks: u64, items: usize, dim: usize, k: usize, effort: Effort,
-                 nq: usize, generation: u64, question: impl Fn(usize) -> Vec<f32>, found: &[i64]) {
-        if budget <= 0.0 || nq == 0 {
+                 nq: usize, generation: u64, table_epoch: u64, question: impl Fn(usize) -> Vec<f32>, found: &[i64]) {
+        if budget <= 0.0 || nq == 0 || items == 0 {
             return;
         }
-        let cost = items.max(1) as f64;
+        // Drop target-calibrated samples produced against an outdated effort table.
+        if matches!(effort, Effort::Target(_)) && table_epoch != self.table_epoch {
+            return;
+        }
+        let cost = items as f64;
         let sample_bytes = dim.saturating_mul(4).saturating_add(k.saturating_mul(8)).max(1);
         let cap = (PENDING_BYTES / sample_bytes).max(1);
         // Use lagged average checks from prior calls so inclusion probability is independent of this query's checks.
@@ -158,6 +171,7 @@ impl SpotChecks {
                     effort,
                     found: found[j * k..(j + 1) * k].to_vec(),
                     generation,
+                    table_epoch,
                 });
             }
         }
@@ -169,7 +183,13 @@ impl SpotChecks {
         }
     }
 
-    pub fn add(&mut self, c: Checked) {
+    /// Record a checked sample; returns `true` if accepted, `false` if dropped as stale.
+    pub fn add(&mut self, c: Checked) -> bool {
+        // Ignore target-calibrated samples from an older effort table epoch (concurrent audit/relearn race).
+        if matches!(c.effort, Effort::Target(_)) && c.table_epoch != self.table_epoch {
+            self.dropped += 1;
+            return false;
+        }
         let s = self.sums.entry(label(c.effort, c.k)).or_default();
         let a = c.correct as f64 / c.k.max(1) as f64;
         s.questions += 1;
@@ -181,22 +201,35 @@ impl SpotChecks {
         if self.window.len() > WINDOW {
             self.window.pop_front();
         }
+        true
+    }
+
+    /// Record a new effort table: bump epoch, clear target sums, drop stale pending target samples.
+    pub fn bump_table_epoch(&mut self) {
+        self.table_epoch = self.table_epoch.wrapping_add(1);
+        self.since_learn = 0;
+        self.sums.retain(|l, _| !l.starts_with("target "));
+        let before = self.pending.len();
+        self.pending.retain(|s| !matches!(s.effort, Effort::Target(_)));
+        self.dropped += (before - self.pending.len()) as u64;
     }
 
     /// One estimate per kind of search. The margin uses the spread of every question of that kind spot-checked so
     /// far (the window), not just those counted since the last reset: a few very wrong questions carry much of the
     /// error, and a small group often misses them.
     pub fn estimates(&self) -> Vec<Estimate> {
+        let mut by_label: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
+        for c in &self.window {
+            if matches!(c.effort, Effort::Target(_)) && c.table_epoch != self.table_epoch {
+                continue;
+            }
+            by_label.entry(label(c.effort, c.k)).or_default().push(c.correct as f64 / c.k.max(1) as f64);
+        }
         self.sums
             .iter()
             .map(|(l, s)| {
-                let seen: Vec<f64> = self
-                    .window
-                    .iter()
-                    .filter(|c| label(c.effort, c.k) == *l)
-                    .map(|c| c.correct as f64 / c.k.max(1) as f64)
-                    .collect();
-                estimate(l, s, &seen)
+                let seen = by_label.get(l).map_or(&[][..], Vec::as_slice);
+                estimate(l, s, seen)
             })
             .collect()
     }
@@ -212,7 +245,6 @@ impl SpotChecks {
 
     /// Forget the counts (the checked questions in the window are kept: they are data, not counts).
     pub fn reset(&mut self) {
-        self.credit = 0.0;
         self.sums.clear();
         self.checks = 0;
         self.dropped = 0;
@@ -261,7 +293,7 @@ mod tests {
     use super::*;
 
     fn checked(correct: u32) -> Checked {
-        Checked { q: vec![0.0], effort: Effort::Target(0.95), k: 10, correct, kth: 1.0, tenth: 1.0, generation: 0 }
+        Checked { q: vec![0.0], effort: Effort::Target(0.95), k: 10, correct, kth: 1.0, tenth: 1.0, generation: 0, table_epoch: 0 }
     }
 
     #[test]
@@ -270,12 +302,12 @@ mod tests {
         let found = vec![0i64; 10 * 100];
         // 1,000 calls of 100 questions, 500 checks each; 10,000 items; budget 2% -> expected ~100 kept
         for _ in 0..1000 {
-            s.offer(0.02, 100 * 500, 10_000, 4, 10, Effort::Target(0.95), 100, 0, |_| vec![0.0; 4], &found);
+            s.offer(0.02, 100 * 500, 10_000, 4, 10, Effort::Target(0.95), 100, 0, 0, |_| vec![0.0; 4], &found);
         }
         assert!((70..=130).contains(&s.pending.len()), "expected ~100 samples, got {}", s.pending.len());
         // a huge budget keeps every question of a call, each once
         let mut all = SpotChecks::default();
-        all.offer(1e9, 1, 10, 4, 10, Effort::List(50), 100, 0, |j| vec![j as f32; 4], &found);
+        all.offer(1e9, 1, 10, 4, 10, Effort::List(50), 100, 0, 0, |j| vec![j as f32; 4], &found);
         let mut seen: Vec<usize> = all.pending.iter().map(|p| p.q[0] as usize).collect();
         seen.sort();
         assert_eq!(seen, (0..100).collect::<Vec<_>>());
@@ -295,8 +327,29 @@ mod tests {
         assert!((m - 0.0173).abs() < 0.001, "margin {m}");
         // all perfect still has a margin
         let mut p = SpotChecks::default();
-        (0..50).for_each(|_| p.add(checked(10)));
+        (0..50).for_each(|_| {
+            p.add(checked(10));
+        });
         assert!(p.estimates()[0].margin.unwrap() > 0.0);
         assert_eq!(s.window.len(), 100);
+    }
+
+    #[test]
+    fn epoch_bump_isolates_estimates_and_rejects_stale_samples() {
+        let mut s = SpotChecks::default();
+        for _ in 0..10 {
+            assert!(s.add(checked(0)));
+        }
+        s.bump_table_epoch();
+        // Old-epoch target sample must be rejected and return false.
+        assert!(!s.add(checked(0)));
+        // New-epoch perfect sample must not inherit old-epoch p10 = 0.0.
+        let mut fresh = checked(10);
+        fresh.table_epoch = s.table_epoch;
+        assert!(s.add(fresh));
+        let est = &s.estimates()[0];
+        assert_eq!(est.questions, 1);
+        assert_eq!(est.accuracy, 1.0);
+        assert_eq!(est.p10, None, "old-epoch misses must not contaminate new-epoch p10");
     }
 }
