@@ -48,6 +48,8 @@ class Demo:
         self.numbers("warm up")
 
     def text(self, item):
+        if item < 0 or item >= len(self.item_answer):
+            return None
         a = int(self.item_answer[item])
         return None if a < 0 else bytes(self.blob[self.at[a]:self.at[a + 1]]).decode("utf-8")
 
@@ -76,8 +78,9 @@ class Demo:
             return out
 
 
-def handler(demo):
+def handler(demo, port):
     page = (HERE / "index.html").read_bytes()
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
     class H(BaseHTTPRequestHandler):
         def send(self, code, body, kind):
@@ -89,22 +92,28 @@ def handler(demo):
             self.wfile.write(body)
 
         def do_GET(self):
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                return self.send(403, b'{"error": "invalid Host header"}', "application/json")
             u = urlparse(self.path)
-            if u.path == "/":
-                return self.send(200, page, "text/html; charset=utf-8")
-            if u.path == "/health":
-                return self.send(200, b"ok", "text/plain")
-            if u.path == "/favicon.ico":   # no icon; answered so the browser logs no error
-                return self.send(204, b"", "image/x-icon")
-            if u.path == "/info":
-                return self.send(200, json.dumps(demo.info).encode(), "application/json")
-            if u.path == "/search":
-                a = parse_qs(u.query)
-                q = (a.get("q") or [""])[0].strip()[:500]
-                if not q:
-                    return self.send(400, b'{"error": "type a question"}', "application/json")
-                return self.send(200, json.dumps(demo.search(q, a.get("numbers") == ["1"])).encode(), "application/json")
-            self.send(404, b"not found", "text/plain")
+            try:
+                if u.path == "/":
+                    return self.send(200, page, "text/html; charset=utf-8")
+                if u.path == "/health":
+                    return self.send(200, b"ok", "text/plain")
+                if u.path == "/favicon.ico":   # no icon; answered so the browser logs no error
+                    return self.send(204, b"", "image/x-icon")
+                if u.path == "/info":
+                    return self.send(200, json.dumps(demo.info).encode(), "application/json")
+                if u.path == "/search":
+                    a = parse_qs(u.query)
+                    q = (a.get("q") or [""])[0].strip()[:500]
+                    if not q:
+                        return self.send(400, b'{"error": "type a question"}', "application/json")
+                    return self.send(200, json.dumps(demo.search(q, a.get("numbers") == ["1"])).encode(), "application/json")
+                self.send(404, b"not found", "text/plain")
+            except Exception as e:
+                self.send(500, json.dumps({"error": str(e)}).encode(), "application/json")
 
         def log_message(self, *a):
             pass
@@ -117,7 +126,7 @@ def main():
     ap.add_argument("--port", type=int, default=8034)
     a = ap.parse_args()
     demo = Demo()
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), handler(demo))
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), handler(demo, a.port))
     print(f"ready on http://127.0.0.1:{a.port}/", flush=True)
     srv.serve_forever()
 

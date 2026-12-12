@@ -196,20 +196,32 @@ def ensure_hdf5(name: str, data_dir: Path) -> Path:
         log(f"Downloading {name} from {spec['url']} -> {path}")
         tmp = path.with_suffix(".tmp")
         if shutil.which("curl"):
-            subprocess.check_call(["curl", "-fSL", "--retry", "5", "--retry-delay", "5", "-C", "-", "-o", str(tmp), spec["url"]])
+            subprocess.check_call([
+                "curl", "-fSL", "--proto", "=https", "--proto-redir", "=https",
+                "--retry", "5", "--retry-delay", "5", "-C", "-", "-o", str(tmp), spec["url"],
+            ])
         else:
-            urllib.request.urlretrieve(spec["url"], tmp)
-        tmp.rename(path)
+            with urllib.request.urlopen(spec["url"], timeout=120) as resp, tmp.open("wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+        target = tmp
+    else:
+        target = path
 
     log(f"Verifying checksum for {name}...")
     if "sha256" in spec:
-        got = sha256_file(path)
+        got = sha256_file(target)
         if got != spec["sha256"]:
+            if target != path:
+                target.unlink(missing_ok=True)
             raise RuntimeError(f"{name} SHA-256 mismatch: got {got}, expected {spec['sha256']}")
     elif "etag_md5_8m" in spec:
-        got = multipart_md5_8m(path)
+        got = multipart_md5_8m(target)
         if got != spec["etag_md5_8m"]:
+            if target != path:
+                target.unlink(missing_ok=True)
             raise RuntimeError(f"{name} multipart MD5 mismatch: got {got}, expected {spec['etag_md5_8m']}")
+    if target != path:
+        target.rename(path)
     ok.write_text("ok\n")
     return path
 
@@ -378,22 +390,28 @@ def load_dataset(
 
 
 def interpolate_qps_at(points: list[dict[str, Any]], target_recall: float = 0.95) -> float | None:
-    """Log-linear interpolation of QPS at `target_recall` along the Pareto frontier of (recall, qps)."""
-    pts = sorted(points, key=lambda p: p["recall"])
-    # Build upper Pareto envelope (keep strictly higher recall with best QPS at or above that recall)
-    below = [p for p in pts if p["recall"] < target_recall]
-    above = [p for p in pts if p["recall"] >= target_recall]
+    """Log-linear interpolation of QPS at `target_recall` along the upper Pareto frontier of (recall, qps)."""
+    # Build upper Pareto frontier: drop any point dominated by another with >= recall and >= qps.
+    by_rec = sorted(points, key=lambda p: (-p["recall"], -p["qps"]))
+    frontier: list[dict[str, Any]] = []
+    best_qps = -1.0
+    for p in by_rec:
+        if p["qps"] > best_qps:
+            frontier.append(p)
+            best_qps = p["qps"]
+    frontier.reverse()
+    below = [p for p in frontier if p["recall"] < target_recall]
+    above = [p for p in frontier if p["recall"] >= target_recall]
     if not above:
         return None
     if not below:
         # Even the fastest tested effort already exceeds target_recall -> floor estimate
         return float(max(p["qps"] for p in above))
-    p1 = max(below, key=lambda p: p["recall"])
-    p2 = min(above, key=lambda p: p["recall"])
+    p1 = below[-1]
+    p2 = above[0]
     if p2["recall"] <= p1["recall"]:
         return float(p2["qps"])
     frac = (target_recall - p1["recall"]) / (p2["recall"] - p1["recall"])
-    # Log-linear interpolation matches VIBE / ann-benchmarks curves smoothly
     log_qps = math.log(max(p1["qps"], 1e-9)) * (1.0 - frac) + math.log(max(p2["qps"], 1e-9)) * frac
     return float(math.exp(log_qps))
 
@@ -451,6 +469,7 @@ def bench_vindex(ds: dict[str, Any], tune: str, reps: int, threads_all: int) -> 
         if rec >= 0.965:
             break
 
+    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     # Use the faster of calibrated or interpolated if calibrated >= 0.95? No: report BOTH honestly!
     return {
@@ -541,6 +560,7 @@ def bench_faiss(ds: dict[str, Any], variant: str, reps: int, threads_all: int) -
             if rec >= 0.965:
                 break
 
+    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     return {
         "tool": variant,
@@ -580,6 +600,7 @@ def bench_hnswlib(ds: dict[str, Any], reps: int, threads_all: int) -> dict[str, 
         if rec >= 0.965:
             break
 
+    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     return {
         "tool": "hnswlib",
@@ -626,6 +647,7 @@ def bench_lorann(ds: dict[str, Any], reps: int, threads_all: int) -> dict[str, A
             qps = len(q_test) / float(np.median(ts_list))
             sweep.append({"effort": [cl, rc], "recall": rec, "qps": qps})
 
+    faiss.omp_set_num_threads(threads_all)
     qps95 = interpolate_qps_at(sweep, 0.95)
     return {
         "tool": "lorann",

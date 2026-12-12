@@ -55,11 +55,29 @@ impl Default for Usage {
 }
 
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(v >= first)` is also true for NaN, on purpose
+#[inline]
 fn bucket(v: f64, first: f64, n: usize) -> usize {
     if !(v >= first) {
         return 0; // below the first edge, zero, or not a number
     }
-    (((v / first).log2() * STEPS) as usize + 1).min(n - 1)
+    let ratio = v / first;
+    if !ratio.is_finite() {
+        return n - 1;
+    }
+    // Exact quarter-octave bucket via IEEE-754 exponent + mantissa thresholds for 2^(1/4), 2^(2/4), 2^(3/4)
+    // (avoids calling libm `log2` twice per query while matching `((ratio).log2() * 4.0) as usize + 1`).
+    let bits = ratio.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    if exp < 0 {
+        return 0;
+    }
+    let frac = bits & ((1u64 << 52) - 1);
+    // 52-bit mantissa fractions of 2^(1/4), 2^(2/4), 2^(3/4)
+    const Q1: u64 = 0x0003_06FE_0A31_B715; // 2^(1/4) - 1
+    const Q2: u64 = 0x0006_A09E_667F_3BCD; // 2^(2/4) - 1
+    const Q3: u64 = 0x000A_E89F_995A_D3AD; // 2^(3/4) - 1
+    let sub = (frac >= Q1) as usize + (frac >= Q2) as usize + (frac >= Q3) as usize;
+    ((exp as usize) * 4 + sub + 1).min(n - 1)
 }
 
 /// The value below which a share `q` of the counts lies, reading the histogram as even on a log scale inside

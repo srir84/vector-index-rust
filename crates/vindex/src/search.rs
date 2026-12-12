@@ -23,6 +23,7 @@ pub struct SortedList {
     cap: usize,
     /// Every entry before `cursor` is opened (lets us skip the prototype's rescan from the top).
     cursor: usize,
+    heaps: BeamHeaps,
 }
 
 impl SortedList {
@@ -118,8 +119,8 @@ fn lower_bound(e: &[Entry], d: f32) -> usize {
 /// "Seen in this search" marks, reset by bumping a stamp instead of clearing the array.
 #[derive(Default)]
 pub struct Visited {
-    stamp: u32,
-    marks: Vec<u32>,
+    stamp: u8,
+    marks: Vec<u8>,
 }
 
 impl Visited {
@@ -141,7 +142,13 @@ impl Visited {
 
     #[inline]
     pub fn mark(&mut self, i: u32) {
-        self.marks[i as usize] = self.stamp;
+        self.visit(i);
+    }
+
+    /// Return whether this slot is new to the current generation.
+    #[inline]
+    fn visit(&mut self, i: u32) -> bool {
+        std::mem::replace(&mut self.marks[i as usize], self.stamp) != self.stamp
     }
 }
 
@@ -150,7 +157,7 @@ impl Visited {
 pub struct Rerank {
     ids: Vec<u32>,
     d: Vec<f32>,
-    pairs: Vec<(f32, u32)>,
+    order: Vec<u64>,
 }
 
 /// Per-thread working memory, reused across searches.
@@ -232,8 +239,7 @@ pub fn walk_with<S: Score, const CHECK_ALIVE: bool>(
                 // marking a deleted item as seen changes nothing (it is skipped either way)
                 let mut m = 0;
                 for &c in chunk {
-                    let take = !visited.seen(c) & (!CHECK_ALIVE || g.is_alive(c as usize));
-                    visited.mark(c);
+                    let take = visited.visit(c) & (!CHECK_ALIVE || g.is_alive(c as usize));
                     fresh[m] = c;
                     m += take as usize;
                 }
@@ -263,6 +269,210 @@ pub fn walk_with<S: Score, const CHECK_ALIVE: bool>(
     (checks, hops)
 }
 
+#[inline]
+fn payload_index(key: u64) -> usize {
+    (!(key as u32)) as usize
+}
+
+// Each heap key orders by distance, then reverse arrival. Payloads stay in one array.
+#[derive(Default)]
+struct BeamHeaps {
+    items: Vec<Entry>,
+    // The worst of the eligible beam entries is at the root.
+    kept: std::collections::BinaryHeap<u64>,
+    pending: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+    // Candidates to reconsider if stage two grows, or if reranking needs a wider pool.
+    candidates: Vec<u64>,
+    record_cap: usize,
+    cutoff: u64,
+}
+
+impl BeamHeaps {
+    #[inline]
+    fn add<const RECORD: bool>(&mut self, id: u32, d: f32, limit: usize) {
+        let bits = if d == 0.0 { 0 } else { d.to_bits() };
+        let order = if bits >> 31 != 0 { !bits } else { bits ^ (1 << 31) };
+        let key = (u64::from(order) << 32) | u64::from(!(self.items.len() as u32));
+        if RECORD && key > self.cutoff {
+            return;
+        }
+        let admit = self.kept.len() < limit || key < *self.kept.peek().unwrap();
+        if !RECORD && !admit {
+            return;
+        }
+        self.items.push(Entry { d, tag: id });
+        if RECORD {
+            self.candidates.push(key);
+            if self.candidates.len() == self.record_cap * 2 {
+                let (_, worst, _) = self.candidates.select_nth_unstable(self.record_cap - 1);
+                self.cutoff = *worst;
+                self.candidates.truncate(self.record_cap);
+            }
+        }
+        if admit {
+            if self.kept.len() < limit {
+                self.kept.push(key);
+            } else {
+                *self.kept.peek_mut().unwrap() = key;
+            }
+            self.pending.push(std::cmp::Reverse(key));
+        }
+    }
+
+    fn activate(&mut self, limit: usize) {
+        self.kept.clear();
+        self.pending.clear();
+        if self.candidates.len() > limit {
+            self.candidates.select_nth_unstable(limit);
+        }
+        for &key in self.candidates.iter().take(limit) {
+            self.kept.push(key);
+            if self.items[payload_index(key)].tag & OPENED == 0 {
+                self.pending.push(std::cmp::Reverse(key));
+            }
+        }
+    }
+
+    fn advance<S: Score, const RECORD: bool>(&mut self, g: &Graph, visited: &mut Visited, sc: &mut S, limit: usize) -> Option<u64> {
+        let mut checks = 0;
+        let mut fresh = [0u32; 256];
+        let mut ds = [0f32; 256];
+        while let Some(std::cmp::Reverse(key)) = self.pending.pop() {
+            if self.kept.len() == limit && key > *self.kept.peek().unwrap() {
+                break;
+            }
+            let slot = &mut self.items[payload_index(key)].tag;
+            let node = *slot as usize;
+            *slot |= OPENED;
+            let mut n = 0;
+            let mut score = |ids: &[u32]| -> Option<()> {
+                // Rolling lookahead prefetch (8 rows ahead) prevents MSHR overflow on wide rows (>128B:
+                // GloVe/GooAQ/LAION/GIST), while narrow 1-line rows (128B Llama) keep single-call batch dispatch.
+                const AHEAD: usize = 8;
+                if !sc.wide_row() || ids.len() <= AHEAD {
+                    for &v in ids {
+                        sc.fetch(v);
+                    }
+                    sc.many(ids, &mut ds[..ids.len()]);
+                } else {
+                    for &v in &ids[..AHEAD] {
+                        sc.fetch(v);
+                    }
+                    let mut pos = 0;
+                    while pos < ids.len() {
+                        let end = (pos + 4).min(ids.len());
+                        let pf_start = pos + AHEAD;
+                        if pf_start < ids.len() {
+                            let pf_end = (pf_start + 4).min(ids.len());
+                            for &v in &ids[pf_start..pf_end] {
+                                sc.fetch(v);
+                            }
+                        }
+                        sc.many(&ids[pos..end], &mut ds[pos..end]);
+                        pos = end;
+                    }
+                }
+                let worst = if RECORD {
+                    Some(self.cutoff)
+                } else if self.kept.len() == limit {
+                    self.kept.peek().copied()
+                } else {
+                    None
+                };
+                let radius = match worst {
+                    Some(key) if key != u64::MAX => self.items[payload_index(key)].d,
+                    _ => f32::INFINITY,
+                };
+                for (&d, &v) in ds.iter().zip(ids) {
+                    if d > radius {
+                        continue;
+                    }
+                    if d.is_nan() {
+                        return None;
+                    }
+                    self.add::<RECORD>(v, d, limit);
+                }
+                checks += ids.len() as u64;
+                Some(())
+            };
+            for links in [g.links(node), g.extra_links(node)] {
+                for &v in links {
+                    let take = visited.visit(v);
+                    fresh[n] = v;
+                    n += take as usize;
+                    if n == fresh.len() {
+                        score(&fresh)?;
+                        n = 0;
+                    }
+                }
+            }
+            score(&fresh[..n])?;
+            if let Some(&std::cmp::Reverse(next_key)) = self.pending.peek() {
+                let next_node = (self.items[payload_index(next_key)].tag & !OPENED) as usize;
+                g.prefetch_links(next_node);
+            }
+        }
+        Some(checks)
+    }
+}
+
+/// Run the same walk on a graph with no tombstones. When a distance is NaN,
+/// the caller restarts with the sorted list to preserve its comparison semantics.
+pub(crate) fn heap_walk<S: Score>(
+    g: &Graph,
+    start: u32,
+    visited: &mut Visited,
+    sc: &mut S,
+    list: &mut SortedList,
+    first: usize,
+    reads: usize,
+    grow: impl FnOnce(f32) -> usize,
+) -> Option<u64> {
+    let mut heaps = std::mem::take(&mut list.heaps);
+    heaps.record_cap = list.cap;
+    heaps.cutoff = u64::MAX;
+    heaps.items.clear();
+    heaps.kept.clear();
+    heaps.pending.clear();
+    heaps.candidates.clear();
+    let d = sc.one(start);
+    if d.is_nan() {
+        return None;
+    }
+    visited.mark(start);
+    heaps.add::<true>(start, d, first);
+    let mut checks = 1 + heaps.advance::<S, true>(g, visited, sc, first)?;
+    // Learned effort stops first with at most L1+1 entries. The runner-up
+    // of a max-heap is the larger of the root's two children.
+    let ranked = heaps.kept.as_slice();
+    let kth = if ranked.len() == crate::effort::L1 + 1 { ranked[1].max(ranked[2]) } else { ranked[0] };
+    let next = grow(heaps.items[payload_index(kth)].d);
+    if next > first {
+        heaps.activate(next);
+        checks += if reads > next {
+            heaps.advance::<S, true>(g, visited, sc, next)?
+        } else {
+            heaps.advance::<S, false>(g, visited, sc, next)?
+        };
+    }
+    if reads <= next {
+        heaps.candidates.clear();
+        heaps.candidates.extend(heaps.kept.iter().copied());
+    }
+    if heaps.candidates.len() > reads {
+        heaps.candidates.select_nth_unstable(reads);
+        heaps.candidates.truncate(reads);
+    }
+    heaps.candidates.sort_unstable();
+    list.size = heaps.candidates.len();
+    list.cursor = 0;
+    for (dst, key) in list.e.iter_mut().zip(&heaps.candidates) {
+        *dst = heaps.items[payload_index(*key)];
+    }
+    list.heaps = heaps;
+    Some(checks)
+}
+
 /// The answer without re-checks: the first k alive entries. Returns how many were written.
 pub fn finish_plain(g: &Graph, list: &SortedList, k: usize, ids: &mut [i64], dists: &mut [f32]) -> usize {
     let mut n = 0;
@@ -286,6 +496,7 @@ pub fn finish_plain(g: &Graph, list: &SortedList, k: usize, ids: &mut [i64], dis
 #[allow(clippy::too_many_arguments)]
 pub fn finish_rerank<S: Score>(
     g: &Graph,
+    all_live: bool,
     list: &SortedList,
     k: usize,
     rerank: usize,
@@ -293,28 +504,36 @@ pub fn finish_rerank<S: Score>(
     buf: &mut Rerank,
     ids: &mut [i64],
     dists: &mut [f32],
+    prefetch: impl FnOnce(&[u32]),
 ) -> (usize, u64) {
     let rr = list.size.min(rerank.max(k));
     buf.ids.clear();
-    for j in 0..list.size {
-        if buf.ids.len() == rr {
-            break;
-        }
-        let i = list.id(j);
-        if g.is_alive(i as usize) {
-            buf.ids.push(i);
-        }
+    if all_live {
+        buf.ids.extend(list.e[..rr].iter().map(|entry| entry.tag & !OPENED));
+    } else {
+        buf.ids.extend((0..list.size).map(|j| list.id(j)).filter(|&id| g.is_alive(id as usize)).take(rr));
     }
+    prefetch(&buf.ids);
     buf.d.resize(buf.ids.len(), 0.0);
     full.many(&buf.ids, &mut buf.d);
-    buf.pairs.clear();
-    buf.pairs.extend(buf.d.iter().copied().zip(buf.ids.iter().copied()));
-    let checks = buf.pairs.len() as u64;
-    buf.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let n = k.min(buf.pairs.len());
-    for j in 0..n {
-        ids[j] = buf.pairs[j].1 as i64;
-        dists[j] = buf.pairs[j].0;
+    // An integer key combines total_cmp distance order with the original beam
+    // position, the stable tie-break previously supplied by sort_by.
+    buf.order.clear();
+    buf.order.extend(buf.d.iter().enumerate().map(|(i, d)| {
+        let bits = d.to_bits();
+        let ordered = if bits >> 31 == 0 { bits ^ (1 << 31) } else { !bits };
+        (u64::from(ordered) << 32) | i as u64
+    }));
+    let checks = buf.order.len() as u64;
+    let n = k.min(buf.order.len());
+    if n < buf.order.len() {
+        buf.order.select_nth_unstable(n);
+    }
+    buf.order[..n].sort_unstable();
+    for (j, &key) in buf.order[..n].iter().enumerate() {
+        let i = key as u32 as usize;
+        ids[j] = buf.ids[i] as i64;
+        dists[j] = buf.d[i];
     }
     (n, checks)
 }
@@ -339,6 +558,64 @@ mod tests {
         assert_eq!(ids(&l), [4, 7, 6]);
         l.shrink_cap(2);
         assert_eq!(ids(&l), [4, 7]);
+    }
+
+    #[test]
+    fn heap_walk_matches_sorted_walk_across_stage_changes_and_ties() {
+        let n = 240;
+        let mut graph = Graph::new(n, 19);
+        for u in 0..n {
+            let links: Vec<_> = (1..=19).map(|j| ((u + j * j + 3 * j) % n) as u32).collect();
+            graph.set_links(u, &links);
+            graph.alive[u] = 1;
+        }
+        graph.set_extra(&[(0, (1..128).collect()), (83, (50..145).collect())]);
+        for (first, next, reads) in [(11, 11, 50), (11, 31, 50), (11, 101, 10), (61, 61, 10), (11, 241, 240)] {
+            let cap = next.max(reads + 1);
+            for salt in 0..8 {
+                let mut score = |i: u32| match (i * 103 + salt) % 17 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => f32::INFINITY,
+                    j => (j as f32) - 9.0,
+                };
+                let mut a = Scratch::default();
+                a.list.reset(cap);
+                a.visited.begin(n);
+                let mut expected = seed(&graph, &mut a.list, &mut a.visited, &[0], &mut score);
+                expected += walk_with::<_, false>(&graph, &mut a.list, &mut a.visited, &mut score, first, None).0;
+                let tenth = a.list.dist(9);
+                expected += walk_with::<_, false>(&graph, &mut a.list, &mut a.visited, &mut score, next, None).0;
+                let mut b = Scratch::default();
+                b.list.reset(cap);
+                b.visited.begin(n);
+                let checks = heap_walk(&graph, 0, &mut b.visited, &mut score, &mut b.list, first, reads, |d| {
+                    if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
+                    next
+                });
+                assert_eq!(checks, Some(expected));
+                assert_eq!(b.list.size, reads.min(a.list.size));
+                for i in 0..b.list.size {
+                    assert_eq!(a.list.id(i), b.list.id(i));
+                    assert_eq!(a.list.dist(i).to_bits(), b.list.dist(i).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visited_marks_survive_growth_and_generation_wrap() {
+        let mut v = Visited::default();
+        v.begin(35);
+        for id in [0, 31, 32, 34] {
+            assert!(v.visit(id));
+            assert!(!v.visit(id));
+        }
+        v.begin(100);
+        for id in [0, 31, 32, 34, 99] { assert!(v.visit(id)); }
+        v.stamp = u8::MAX;
+        v.begin(100);
+        for id in [0, 31, 32, 34, 99] { assert!(v.visit(id)); }
     }
 
     #[test]

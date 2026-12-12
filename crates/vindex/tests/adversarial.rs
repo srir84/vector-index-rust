@@ -270,7 +270,7 @@ fn audit_sampling_is_unbiased_between_easy_and_hard_singleton_queries() {
         let hard = step % 2 == 1;
         let checks = if hard { 10_000 } else { 100 };
         let tag = if hard { 1.0f32 } else { 0.0f32 };
-        spot.offer(0.02, checks, 10_000, 4, 10, Effort::Target(0.95), 1, 0, |_| vec![tag; 4], &found);
+        spot.offer(0.02, checks, 10_000, 4, 10, Effort::Target(0.95), 1, 0, 0, |_| vec![tag; 4], &found);
     }
     let n_easy = spot.pending.iter().filter(|s| s.q[0] == 0.0).count();
     let n_hard = spot.pending.iter().filter(|s| s.q[0] == 1.0).count();
@@ -487,4 +487,88 @@ fn second_adapt_queries_clears_stale_ood_train_queries() {
     let r2 = idx.adapt_queries(&x[..80 * d]).unwrap();
     assert!(!r2.question_links, "in-distribution re-adaptation must clear stale OOD query links");
     assert_eq!(idx.refresh_query_links().unwrap(), 0);
+}
+
+#[test]
+fn security_bounds_reject_unbounded_settings_k_nan_disk_and_symlinks() {
+    // 1. Unbounded settings rejected cleanly before allocation.
+    assert!(Index::new(8, Metric::Cos, Settings { l_build: usize::MAX, ..Settings::default() }).is_err());
+    assert!(Index::new(8, Metric::Cos, Settings { r: 100_000, ..Settings::default() }).is_err());
+    assert!(Index::new(100_000, Metric::Cos, Settings::default()).is_err());
+    assert!(Index::new(8, Metric::Cos, Settings { q_topk: 100_000, ..Settings::default() }).is_err());
+
+    let d = 8;
+    let x = random_data(80, d, 991);
+    let mut idx = Index::new(d, Metric::L2, Settings { r: 6, l_build: 16, learned_effort: false, ..Settings::default() }).unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+
+    // 2. Unbounded k rejected cleanly (no OOM abort / panic).
+    assert!(idx.search(&x[..d], 1 << 40, Effort::List(10)).is_err());
+    assert!(idx.search(&x[..d], 100_001, Effort::List(10)).is_err());
+
+    // 3. Crafted meta.bin with huge l_build rejected on load.
+    let dir = tmp_dir("sec-bounds");
+    idx.save(&dir).unwrap();
+    let mut meta = fs::read(dir.join("meta.bin")).unwrap();
+    // Header layout: MAGIC(8) + ver(4) + endian(4) + dim(8) + metric(4) + r(8) + l_build(8) -> offset 36..44
+    meta[36..44].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    fs::write(dir.join("meta.bin"), &meta).unwrap();
+    assert!(Index::load(&dir, Numbers::Ram).is_err(), "crafted huge l_build in meta.bin must fail load");
+
+    // 4. NaN injected into numbers.f32 rejected on RAM load.
+    idx.save(&dir).unwrap();
+    let mut nums = fs::read(dir.join("numbers.f32")).unwrap();
+    nums[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(dir.join("numbers.f32"), &nums).unwrap();
+    assert!(Index::load(&dir, Numbers::Ram).is_err(), "NaN in numbers.f32 must fail RAM load");
+
+    // 5. Symlinked numbers.f32 rejected on both RAM and SSD load (Unix).
+    #[cfg(unix)]
+    {
+        idx.save(&dir).unwrap();
+        let target_copy = dir.join("real_numbers.bin");
+        fs::rename(dir.join("numbers.f32"), &target_copy).unwrap();
+        std::os::unix::fs::symlink(&target_copy, dir.join("numbers.f32")).unwrap();
+        assert!(Index::load(&dir, Numbers::Ram).is_err(), "symlinked numbers.f32 must fail RAM load");
+        assert!(Index::load(&dir, Numbers::Ssd).is_err(), "symlinked numbers.f32 must fail SSD load");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn implicit_state_all_deleted_search_and_effort_epoch_isolation() {
+    let (n, d) = (120, 8);
+    let x = random_data(n, d, 992);
+    let tq = random_data(60, d, 993);
+    let mut idx = Index::new(
+        d,
+        Metric::Cos,
+        Settings { r: 6, l_build: 16, effort_questions: 60, audit_budget: 1e12, relearn_every: 0, ..Settings::default() },
+    )
+    .unwrap();
+    idx.build_auto_ids(&x, Some(&tq)).unwrap();
+
+    // Queue target samples, then re-calibrate effort table -> stale pending samples must be dropped.
+    let _ = idx.search(&tq[..10 * d], 5, Effort::Target(0.95)).unwrap();
+    assert!(idx.spot_report().pending > 0);
+    idx.learn_effort(&tq).unwrap();
+    assert_eq!(idx.spot_report().pending, 0, "learn_effort must drop stale pending target samples");
+
+    // Heavy churn must trigger stale-effort diagnostic note.
+    for i in 0..100u64 {
+        idx.update(i, &random_data(1, d, 1000 + i)).unwrap();
+    }
+    let notes = idx.diagnostics();
+    assert!(
+        notes.iter().any(|s| s.what.contains("effort table may be stale")),
+        "expected stale effort diagnostic after heavy churn, got: {notes:?}"
+    );
+
+    // Deleting all items and searching must return -1 cleanly and NOT poison audit with 0% recall.
+    for i in 0..n as u64 {
+        idx.delete(i).unwrap();
+    }
+    let out = idx.search(&tq[..d], 5, Effort::List(10)).unwrap();
+    assert_eq!(out.ids, vec![-1; 5]);
+    assert_eq!(idx.spot_report().pending, 0, "searching an all-deleted index must not enqueue bogus audit samples");
 }

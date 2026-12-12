@@ -195,3 +195,9 @@ def test_day_zero_quickstart_1d_search_and_adapt_queries(data, tmp_path):
     # Research/debug helpers are excluded from default public builds
     assert not hasattr(vindex, "debug_distances")
     assert not hasattr(idx, "build_buckets")
+
+    # Security caps: unbounded k and threads must raise ValueError cleanly
+    with pytest.raises(ValueError):
+        idx.search(q[:2], k=10**9, list_size=10)
+    with pytest.raises(ValueError):
+        idx.search(q[:2], k=5, list_size=10, threads=10**6)

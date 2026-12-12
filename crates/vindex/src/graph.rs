@@ -98,7 +98,7 @@ impl Graph {
     }
 
     pub fn set_links(&mut self, u: usize, list: &[u32]) {
-        debug_assert!(list.len() <= self.slots);
+        assert!(list.len() <= self.slots, "link list length {} exceeds slots {}", list.len(), self.slots);
         let base = u * self.slots;
         self.nbrs[base..base + list.len()].copy_from_slice(list);
         self.deg[u] = list.len() as u32;

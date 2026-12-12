@@ -137,12 +137,57 @@ struct Staged<'a> {
     committed: bool,
 }
 
+/// Cap metadata/JSON files at 16 MiB so a symlink to `/dev/zero` or crafted file cannot OOM `load`.
+const MAX_META_BYTES: u64 = 16 << 20;
+
+/// Open a regular file without following symlinks (prevents symlink exfiltration & `/dev/zero` DoS),
+/// returning both the opened handle and its verified byte size from the same descriptor.
+fn open_regular(path: &Path, label: &str) -> Result<(fs::File, usize)> {
+    let lmeta = fs::symlink_metadata(path).map_err(|e| Error(format!("{label}: {e}")))?;
+    if !lmeta.file_type().is_file() {
+        return Err(Error(format!("{label}: must be a regular file (not a symlink or special file)")));
+    }
+    let f = fs::File::open(path).map_err(|e| Error(format!("{label}: {e}")))?;
+    let fmeta = f.metadata().map_err(|e| Error(format!("{label}: {e}")))?;
+    if !fmeta.is_file() {
+        return Err(Error(format!("{label}: must be a regular file")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(Error(format!("{label}: file changed while opening")));
+        }
+    }
+    Ok((f, fmeta.len() as usize))
+}
+
+/// Read a small metadata/JSON file safely (regular file only, capped at `MAX_META_BYTES`).
+fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let (f, size) = open_regular(path, label)?;
+    if size as u64 > MAX_META_BYTES {
+        return Err(Error(format!("{label}: exceeds maximum size of {MAX_META_BYTES} bytes")));
+    }
+    let mut buf = Vec::with_capacity(size);
+    f.take(MAX_META_BYTES + 1).read_to_end(&mut buf).map_err(|e| Error(format!("{label}: {e}")))?;
+    if buf.len() as u64 > MAX_META_BYTES {
+        return Err(Error(format!("{label}: exceeds maximum size of {MAX_META_BYTES} bytes")));
+    }
+    Ok(buf)
+}
+
 impl<'a> Staged<'a> {
     fn new(dir: &'a Path) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tag = format!("{}.{seq}", std::process::id());
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64);
+        let mut z = nanos ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let tag = format!("{}.{seq}.{z:016x}", std::process::id());
         Staged { dir, tag, names: Vec::new(), gone: Vec::new(), committed: false }
     }
 
@@ -152,7 +197,14 @@ impl<'a> Staged<'a> {
 
     fn write(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
         self.names.push(name);
-        let mut f = fs::File::create(self.tmp(name)).map_err(io)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(self.tmp(name)).map_err(io)?;
         f.write_all(bytes).map_err(io)?;
         f.sync_all().map_err(io)
     }
@@ -190,32 +242,37 @@ impl Drop for Staged<'_> {
     }
 }
 
-/// Read a whole file of plain numbers of type T straight into `out`, checking first that its size is exactly
-/// `out`'s (so nothing is read twice or held twice while loading).
+/// Read a whole file of plain numbers of type T straight into `out`, verifying regular-file status and
+/// exact byte length on the same opened descriptor (no symlink following, no TOCTOU).
 fn read_into<T: Copy>(dir: &Path, name: &str, out: &mut [T]) -> Result<()> {
     let path = dir.join(name);
-    let size = fs::metadata(&path).map_err(|e| Error(format!("{name}: {e}")))?.len() as usize;
+    let (mut f, size) = open_regular(&path, name)?;
     let want = std::mem::size_of_val(out);
     if size != want {
         return Err(Error(format!("{name} has {size} bytes, expected {want}: the folder is damaged or from another index")));
     }
     // SAFETY: `out` holds exactly `want` bytes of plain numbers; any byte pattern is a valid value for them.
     let buf = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, want) };
-    fs::File::open(&path).map_err(io)?.read_exact(buf).map_err(io)
+    f.read_exact(buf).map_err(io)
 }
 
-/// Read a whole file of `count` plain numbers of type T, validating expected byte length BEFORE allocating.
+/// Read a whole file of `count` plain numbers of type T, validating regular-file status and expected byte
+/// length BEFORE allocating.
 fn read_numbers<T: Copy + Default>(dir: &Path, name: &str, count: usize) -> Result<Vec<T>> {
     let want = count
         .checked_mul(std::mem::size_of::<T>())
         .ok_or_else(|| Error(format!("{name}: expected size overflows")))?;
     let path = dir.join(name);
-    let size = fs::metadata(&path).map_err(|e| Error(format!("{name}: {e}")))?.len() as usize;
+    let (mut f, size) = open_regular(&path, name)?;
     if size != want {
         return Err(Error(format!("{name} has {size} bytes, expected {want}: the folder is damaged or from another index")));
     }
-    let mut v = vec![T::default(); count];
-    read_into(dir, name, &mut v)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).map_err(|_| Error(format!("{name}: allocation too large ({want} bytes)")))?;
+    v.resize(count, T::default());
+    // SAFETY: `v` holds exactly `want` bytes of plain numbers; any byte pattern is a valid value for them.
+    let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, want) };
+    f.read_exact(buf).map_err(io)?;
     Ok(v)
 }
 
@@ -398,13 +455,15 @@ impl Index {
                 _ => "append",
             }.to_string()));
         }
-        if let Some(g) = self.item_gap.get() {
-            if *g > 0.0 && g.is_finite() {
-                extras.push(("item_gap", format!("{g:?}")));
-            }
+        if let Some(g) = self.cached_item_gap() {
+            extras.push(("item_gap", format!("{g:?}")));
         }
         if self.generation != self.changes {
             extras.push(("generation", self.generation.to_string()));
+        }
+        let eg = self.effort_gen.load(std::sync::atomic::Ordering::Relaxed);
+        if self.has_learned_effort() && eg != self.generation {
+            extras.push(("effort_gen", eg.to_string()));
         }
         {
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -494,7 +553,7 @@ impl Index {
         if cfg!(target_endian = "big") {
             return Err(Error("loading needs a little-endian machine".into()));
         }
-        let meta = fs::read(dir.join("meta.bin")).map_err(|e| Error(format!("meta.bin: {e}")))?;
+        let meta = read_bounded(&dir.join("meta.bin"), "meta.bin")?;
         let mut r = R { b: &meta, at: 0 };
         if r.take(8)? != MAGIC {
             return Err(Error("not a vindex folder (meta.bin has the wrong magic word)".into()));
@@ -537,7 +596,7 @@ impl Index {
             Vec::new()
         };
         // Load extensible settings before validating codes (e.g. 4-bit codes require 16-bit queries).
-        for (k, v) in extras.iter().filter(|(k, _)| !matches!(k.as_str(), "item_gap" | "generation" | "snapshot_id")) {
+        for (k, v) in extras.iter().filter(|(k, _)| !matches!(k.as_str(), "item_gap" | "generation" | "effort_gen" | "snapshot_id")) {
             s.set(k, v)?;
         }
         // Migrate legacy pre-validation settings (`degree_slack < 1.0`, `max_batch_frac == 0.0`) from older saves.
@@ -563,17 +622,21 @@ impl Index {
             let max_level = n.max(100_000);
             if e.cuts.len() != crate::effort::N_BINS - 1
                 || nl == 0
+                || nl > crate::effort::L_GRID.len()
                 || e.cuts.iter().any(|c| !c.is_finite())
                 || e.levels.iter().any(|&l| l == 0 || l > max_level)
+                || !e.levels.windows(2).all(|w| w[0] < w[1])
                 || want.is_none_or(|w| e.correct.len() != w || e.checks.len() != w)
+                || e.correct.iter().any(|&v| !v.is_finite() || v < 0.0)
+                || e.checks.iter().any(|&v| !v.is_finite() || v < 0.0)
             {
                 return Err(Error("meta.bin: learned effort table is damaged".into()));
             }
         }
-        // Check expected array file sizes before allocating memory from untrusted header counts.
+        // Check expected array file sizes (and regular-file status) before allocating from untrusted headers.
         let check_size = |name: &str, count: usize, elem: usize| -> Result<()> {
             let want = count.checked_mul(elem).ok_or_else(|| Error(format!("meta.bin: {name} size overflows")))?;
-            let size = fs::metadata(dir.join(name)).map_err(|e| Error(format!("{name}: {e}")))?.len() as usize;
+            let (_, size) = open_regular(&dir.join(name), name)?;
             if size != want {
                 return Err(Error(format!("{name} has {size} bytes, expected {want}: the folder is damaged or from another index")));
             }
@@ -586,7 +649,8 @@ impl Index {
         check_size("ids.u64", n, 8)?;
         check_size("free.u32", n_free + n_pending, 4)?;
         check_size("numbers.f32", n.checked_mul(d).ok_or_else(|| Error("meta.bin: numbers size overflows".into()))?, 4)?;
-        let cap = n.max((n as f64 * (1.0 + s.spare as f64)) as usize);
+        let load_spare = (s.spare as f64).min(2.0);
+        let cap = n.max((n as f64 * (1.0 + load_spare)) as usize);
         if cap.checked_mul(slots).is_none() || cap.checked_mul(d).is_none() {
             return Err(Error("meta.bin: capacity overflows".into()));
         }
@@ -642,6 +706,7 @@ impl Index {
             Numbers::Ram => {
                 let mut data = vec![0f32; cap * d];
                 read_into(dir, "numbers.f32", &mut data[..n * d])?;
+                crate::index::check_finite(&data[..n * d], "numbers.f32")?;
                 Store::Ram { dim: d, data }
             }
             Numbers::Ssd => {
@@ -678,7 +743,9 @@ impl Index {
         };
         let train_q = if n_train > 0 {
             let count = n_train.checked_mul(d).ok_or_else(|| Error("meta.bin: train_q size overflows".into()))?;
-            Some(read_numbers::<f32>(dir, "train_q.f32", count)?)
+            let tq = read_numbers::<f32>(dir, "train_q.f32", count)?;
+            crate::index::check_finite(&tq, "train_q.f32")?;
+            Some(tq)
         } else {
             None
         };
@@ -703,11 +770,15 @@ impl Index {
         idx.pending_free = fl[n_free..].to_vec();
         idx.codes = codes;
         idx.set_learned(effort);
+        if let Some((_, v)) = extras.iter().find(|(k, _)| k == "effort_gen") {
+            let eg: u64 = v.parse().map_err(|_| Error(format!("meta.bin: effort_gen {v:?} is not a number")))?;
+            idx.effort_gen.store(eg, std::sync::atomic::Ordering::Relaxed);
+        }
         idx.train_q = train_q;
         if let Some((_, v)) = extras.iter().find(|(k, _)| k == "item_gap") {
             let g: f32 = v.parse().map_err(|_| Error(format!("meta.bin: item_gap {v:?} is not a number")))?;
             if g > 0.0 && g.is_finite() {
-                let _ = idx.item_gap.set(g);
+                *idx.item_gap.lock().unwrap_or_else(|e| e.into_inner()) = Some((g, idx.generation));
             }
         }
         // Apply query-quantization setting to loaded codes now that metadata is parsed.
@@ -718,16 +789,18 @@ impl Index {
         // what the build's tuning tried, when it ran
         let tp = dir.join("tuning.json");
         if tp.exists() {
-            let text = fs::read(&tp).map_err(io)?;
+            let text = read_bounded(&tp, "tuning.json")?;
             idx.tuning = Some(serde_json::from_slice(&text).map_err(|e| Error(format!("tuning.json: {e}")))?);
         }
         // usage stats: missing in version 1 folders
         let up = dir.join("usage.json");
         if up.exists() {
-            let text = fs::read(&up).map_err(io)?;
+            let text = read_bounded(&up, "usage.json")?;
             let mut m: MonitorIn = serde_json::from_slice(&text).map_err(|e| Error(format!("usage.json: {e}")))?;
             let q_count = m.checked.len().checked_mul(d).ok_or_else(|| Error("usage.json: checked_q size overflows".into()))?;
             let q: Vec<f32> = read_numbers(dir, "checked_q.f32", q_count)?;
+            crate::index::check_finite(&q, "checked_q.f32")?;
+            let epoch = m.spot_checks.table_epoch;
             for (rec, row) in m.checked.iter().zip(q.chunks_exact(d)) {
                 let effort = match (rec.target, rec.list) {
                     (Some(t), None) => Effort::Target(t),
@@ -742,12 +815,13 @@ impl Index {
                     kth: rec.kth,
                     tenth: rec.tenth,
                     generation: rec.generation,
+                    table_epoch: epoch,
                 });
             }
             idx.set_monitor(m.usage, m.spot_checks);
         }
         // Snapshot integrity check: ensure meta.bin did not change during load (guards concurrent save/load).
-        let meta_after = fs::read(dir.join("meta.bin")).map_err(|e| Error(format!("meta.bin: {e}")))?;
+        let meta_after = read_bounded(&dir.join("meta.bin"), "meta.bin")?;
         if meta_after != meta {
             return Err(Error("the index folder changed while loading; retry load".into()));
         }
@@ -902,7 +976,7 @@ mod tests {
         let b = Index::load(&dir, Numbers::Ram).unwrap();
         assert_eq!(a.usage(), b.usage());
         assert_eq!((b.usage().calls, b.usage().questions, b.usage().fixed), (2, 45, 5));
-        assert_eq!(b.item_gap.get().copied(), Some(gap));
+        assert_eq!(b.cached_item_gap(), Some(gap));
         assert!(b.s.track_usage);
         assert_eq!(b.s.audit_budget, 1e12);
         // the spot checks, margins included (they use the checked questions' spread)
@@ -928,7 +1002,7 @@ mod tests {
         fs::remove_file(dir.join("usage.json")).unwrap();
         let c = Index::load(&dir, Numbers::Ram).unwrap();
         assert_eq!(c.usage(), crate::usage::Usage::default());
-        assert!(c.item_gap.get().is_none());
+        assert!(c.cached_item_gap().is_none());
         assert_eq!(c.search(&tq[..d * 3], 10, Effort::List(30)).unwrap().ids, a.search(&tq[..d * 3], 10, Effort::List(30)).unwrap().ids);
         let _ = fs::remove_dir_all(&dir);
     }

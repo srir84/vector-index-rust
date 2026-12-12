@@ -69,6 +69,20 @@ impl Index {
             }
         }
 
+        // stale learned effort table after heavy churn
+        if self.has_learned_effort() && alive > 0 {
+            let eg = self.effort_gen.load(std::sync::atomic::Ordering::Relaxed);
+            let stale_changes = self.generation.saturating_sub(eg);
+            let threshold = (alive / 10).max(100) as u64;
+            if stale_changes >= threshold {
+                out.push(note(
+                    "Learned effort table may be stale after index mutations.".into(),
+                    format!("{stale_changes} mutations occurred since effort calibration (live items: {alive}). \
+                             Run audit() or adapt_queries()/learn_effort() to recalibrate."),
+                ));
+            }
+        }
+
         // accuracy below a target (emits alert when below target before auto-relearn can run, or when auto-relearn is off)
         let spot = self.spot_report();
         let checked_len = self.monitor().spot.window.len();

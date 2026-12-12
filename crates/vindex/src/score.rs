@@ -27,6 +27,12 @@ pub trait Score {
     /// Start loading item `i`'s numbers (a hint; it never changes results).
     #[inline]
     fn fetch(&self, _i: u32) {}
+
+    /// Whether a scored row spans more than one 128-byte cache line (benefits from rolling prefetch).
+    #[inline]
+    fn wide_row(&self) -> bool {
+        false
+    }
 }
 
 /// A closure scores one item at a time, with no loading hints.
@@ -70,6 +76,8 @@ impl Score for CodeScore<'_> {
     #[inline]
     fn many(&mut self, ids: &[u32], out: &mut [f32]) {
         let (c, p) = (self.codes, self.prep);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if c.short_batch(p, ids, out) { return; }
         by_fours(ids, out, |g| c.distance_n(p, g.map(|i| i as usize)), |i| c.distance(p, i as usize));
     }
 
@@ -77,6 +85,12 @@ impl Score for CodeScore<'_> {
     fn fetch(&self, i: u32) {
         let row = self.codes.row(i as usize);
         prefetch_bytes(row.as_ptr(), row.len());
+        self.codes.prefetch_norm2(i as usize);
+    }
+
+    #[inline]
+    fn wide_row(&self) -> bool {
+        self.codes.row_bytes() > 128
     }
 }
 
@@ -163,7 +177,7 @@ mod tests {
                     codes.set(i, row);
                 }
                 let mut p = Prepared::default();
-                codes.prepare(&q, &mut p);
+                codes.prepare_search(&q, &mut p);
                 let mut cs = CodeScore { codes: &codes, prep: &p };
                 for (o, &i) in one.iter_mut().zip(&ids) {
                     *o = cs.one(i);
@@ -173,4 +187,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn packed_queries_match_public_distances_for_every_batch_tail() {
+        for d in [1, 17, 33, 100, 128, 200, 512, 768, 960] {
+            let x = data(8 * d, d as u64);
+            let q = data(d, 31);
+            for metric in [Metric::Cos, Metric::Ip, Metric::L2] {
+                for bits in [4, 8] {
+                    let mut codes = Codes::train_bits(x.chunks(d), d, metric, 8, bits);
+                    codes.qbits = 16;
+                    for (i, row) in x.chunks(d).enumerate() { codes.set(i, row); }
+                    let mut public = Prepared::default();
+                    let mut packed = Prepared::default();
+                    codes.prepare(&q, &mut public);
+                    codes.prepare_search(&q, &mut packed);
+                    let ids = [6, 3, 1, 0, 7, 4, 5, 2];
+                    let expected = ids.map(|id| codes.distance(&public, id as usize).to_bits());
+                    let mut scorer = CodeScore { codes: &codes, prep: &packed };
+                    for n in 0..=ids.len() {
+                        let mut out = [0.0; 8];
+                        scorer.many(&ids[..n], &mut out[..n]);
+                        assert_eq!(&out.map(f32::to_bits)[..n], &expected[..n]);
+                    }
+                }
+            }
+        }
+    }
+
 }

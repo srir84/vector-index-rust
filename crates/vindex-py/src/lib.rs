@@ -350,8 +350,8 @@ impl PyIndex {
     }
 
     fn pool(&self, threads: usize) -> PyResult<Arc<ThreadPool>> {
-        if threads == 0 {
-            return Err(PyValueError::new_err("threads must be at least 1"));
+        if threads == 0 || threads > 1024 {
+            return Err(PyValueError::new_err("threads must be in 1..=1024"));
         }
         let mut pools = self.pools.lock().map_err(|_| PyValueError::new_err("thread pool lock poisoned"))?;
         if let Some(p) = pools.get(&threads) {

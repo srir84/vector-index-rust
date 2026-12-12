@@ -35,6 +35,8 @@ pub struct Prepared {
     pub c_f32: f32,
     pub qn2: f64,
     pub a16: Vec<i16>,
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    planes: Vec<u8>,
     pub a8: Vec<i8>,
     pub scale: f64,
     pub scale_f32: f32,
@@ -176,10 +178,20 @@ impl Codes {
         &self.data[slot * rb..(slot + 1) * rb]
     }
 
+    /// Prefetch the L2 squared-norm entry for `slot` (no-op for Cos/Ip).
+    #[inline(always)]
+    pub fn prefetch_norm2(&self, slot: usize) {
+        if let Some(p) = self.norm2.get(slot) {
+            crate::prefetch::prefetch_bytes(p as *const f64 as *const u8, std::mem::size_of::<f64>());
+        }
+    }
+
     /// Prepare a query once; then `distance` is one pass over the copy's bytes.
     /// Reuses buffers inside `out` for zero heap allocations in steady state. Uses pure `f32` on the
     /// hot search loop for normal-scale `Cos`/`Ip` queries and `f64` for `L2` and extreme scales.
     pub fn prepare(&self, q: &[f32], out: &mut Prepared) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        out.planes.clear();
         out.a.clear();
         out.a64.clear();
         out.fallback_f32 = false;
@@ -254,6 +266,55 @@ impl Codes {
         }
     }
 
+    pub(crate) fn prepare_search(&self, q: &[f32], out: &mut Prepared) {
+        self.prepare(q, out);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if self.qbits == 16
+            && !out.fallback_f32
+            && std::arch::is_aarch64_feature_detected!("i8mm")
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            use std::arch::aarch64::*;
+            let blocks = out.a16.len() / 16;
+            out.planes.resize(32 * blocks, 0);
+            // SAFETY: each complete block is exactly 32 bytes on both sides.
+            unsafe {
+                for b in 0..blocks {
+                    let x = vld2q_u8(out.a16.as_ptr().add(16 * b).cast::<u8>());
+                    let to = out.planes.as_mut_ptr().add(32 * b);
+                    vst1q_u8(to, x.0);
+                    vst1q_u8(to.add(16), x.1);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn integer_dots<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [i32; N] {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if !p.planes.is_empty() {
+            let packed = self.bits == 4;
+            let count = if packed { self.row_bytes() * 2 } else { self.dim };
+            assert!(p.a16.len() == count && p.planes.len() == count / 16 * 32);
+            // SAFETY: prepare created private planes only on CPUs supporting both byte dots.
+            // Rows came from self.row and the two query-buffer lengths were checked above.
+            unsafe {
+                if packed {
+                    return byte_dot_blocks::<N, true, 0, true>(&p.a16, rows, &p.planes);
+                }
+                if count == 128 {
+                    return byte_dot_blocks::<N, false, 8, true>(&p.a16, rows, &p.planes);
+                }
+                return byte_dot_blocks::<N, false, 0, true>(&p.a16, rows, &p.planes);
+            }
+        }
+        if self.bits == 4 {
+            dot_u4_i16_n(&p.a16, rows)
+        } else {
+            dot_u8_i16_n(&p.a16, rows)
+        }
+    }
+
     /// Fast `f32` sums for normal-scale `Cos`/`Ip` queries.
     #[inline]
     fn sums_f32<const N: usize>(&self, p: &Prepared, rows: [&[u8]; N]) -> [f32; N] {
@@ -261,8 +322,7 @@ impl Codes {
             return dot_u8_n(&p.a, rows);
         }
         match self.qbits {
-            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale_f32 * v as f32),
-            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale_f32 * v as f32),
+            16 => self.integer_dots(p, rows).map(|v| p.scale_f32 * v as f32),
             8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale_f32 * (v as i64 + 128i64 * p.a8_sum) as f32),
             _ => dot_u8_n(&p.a, rows),
         }
@@ -275,8 +335,7 @@ impl Codes {
             return dot_u8_n(&p.a, rows).map(|v| v as f64);
         }
         match self.qbits {
-            16 if self.bits == 4 => dot_u4_i16_n(&p.a16, rows).map(|v| p.scale * v as f64),
-            16 => dot_u8_i16_n(&p.a16, rows).map(|v| p.scale * v as f64),
+            16 => self.integer_dots(p, rows).map(|v| p.scale * v as f64),
             8 => dot_u8_i8_n(&p.a8, rows).map(|v| p.scale * (v as i64 + 128i64 * p.a8_sum) as f64),
             _ => dot_u8_n(&p.a, rows).map(|v| v as f64),
         }
@@ -332,12 +391,127 @@ impl Codes {
         out
     }
 
+    /// A short quantized row has few instructions. Select the kernel once per neighbor group.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline]
+    pub(crate) fn short_batch(&self, p: &Prepared, ids: &[u32], out: &mut [f32]) -> bool {
+        if self.dim != 128
+            || self.bits != 8
+            || self.qbits != 16
+            || p.planes.len() != 256
+            || p.a16.len() != 128
+            || p.use_f64
+            || p.fallback_f32
+            || self.metric == Metric::L2
+        {
+            return false;
+        }
+        #[inline]
+        fn group<const N: usize>(codes: &Codes, p: &Prepared, ids: [u32; N]) -> [f32; N] {
+            let rows = ids.map(|id| {
+                let start = id as usize * 128;
+                &codes.data[start..start + 128]
+            });
+            // SAFETY: the caller checked the query lengths; prepare populated the private
+            // planes on a byte-dot-capable CPU, and each bounded row has 128 bytes.
+            let sums = unsafe { byte_dot_blocks::<N, false, 8, true>(&p.a16, rows, &p.planes) };
+            sums.map(|v| {
+                let s = p.c_f32 + p.scale_f32 * v as f32;
+                if codes.metric == Metric::Cos {
+                    1.0 - s
+                } else {
+                    -s
+                }
+            })
+        }
+        let mut i = 0;
+        while i + 4 <= ids.len() {
+            out[i..i + 4].copy_from_slice(&group(self, p, [ids[i], ids[i + 1], ids[i + 2], ids[i + 3]]));
+            i += 4;
+        }
+        let out = &mut out[..ids.len()];
+        match ids[i..] {
+            [a, b, c] => out[i..].copy_from_slice(&group(self, p, [a, b, c])),
+            [a, b] => out[i..].copy_from_slice(&group(self, p, [a, b])),
+            [a] => out[i] = group(self, p, [a])[0],
+            _ => {}
+        }
+        true
+    }
+
     /// Bytes kept in memory for the copies (the scale arrays are tiny and left out, as in the prototype).
     pub fn bytes_per_item(&self) -> usize {
         self.row_bytes()
     }
 }
 
+
+/// Split each signed query word into an unsigned low byte and a signed high byte.
+/// The two byte dots reconstruct the original dot exactly, without requantizing the query.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "dotprod,i8mm")]
+unsafe fn byte_dot_i16<const N: usize, const FOUR: bool>(a: &[i16], rows: [&[u8]; N]) -> [i32; N] {
+    if !FOUR && a.len() == 128 {
+        return byte_dot_blocks::<N, FOUR, 8, false>(a, rows, &[]);
+    }
+    byte_dot_blocks::<N, FOUR, 0, false>(a, rows, &[])
+}
+
+// Fixed trip counts let LLVM keep the eight query blocks of short embeddings in registers.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "dotprod,i8mm")]
+unsafe fn byte_dot_blocks<const N: usize, const FOUR: bool, const BLOCKS: usize, const PACKED: bool>(
+    a: &[i16],
+    rows: [&[u8]; N],
+    planes: &[u8],
+) -> [i32; N] {
+    use std::arch::aarch64::*;
+    let bytes = if FOUR { a.len() / 2 } else { a.len() };
+    let mut lo = [vdupq_n_u32(0); N];
+    let mut hi = [vdupq_n_s32(0); N];
+    let mask = vdupq_n_u8(15);
+    let stride = if FOUR { 32 } else { 16 };
+    let blocks = if BLOCKS == 0 { bytes / 16 } else { BLOCKS };
+    for block in 0..blocks {
+        let get = |i: usize| {
+            if PACKED {
+                let p = planes.as_ptr().add(i * 2);
+                uint8x16x2_t(vld1q_u8(p), vld1q_u8(p.add(16)))
+            } else {
+                vld2q_u8(a.as_ptr().add(i).cast::<u8>())
+            }
+        };
+        let first = get(block * stride);
+        let second = if FOUR { get(block * stride + 16) } else { first };
+        for r in 0..N {
+            let packed = vld1q_u8(rows[r].as_ptr().add(block * 16));
+            let code = if FOUR { vandq_u8(packed, mask) } else { packed };
+            let mut add = |c: uint8x16_t, words: uint8x16x2_t| {
+                std::arch::asm!(
+                    "udot {low:v}.4s, {code:v}.16b, {ql:v}.16b",
+                    "usdot {high:v}.4s, {code:v}.16b, {qh:v}.16b",
+                    low = inout(vreg) lo[r], high = inout(vreg) hi[r],
+                    code = in(vreg) c, ql = in(vreg) words.0, qh = in(vreg) words.1,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            };
+            add(code, first);
+            if FOUR {
+                add(vshrq_n_u8::<4>(packed), second);
+            }
+        }
+    }
+    std::array::from_fn(|r| {
+        let sum = vaddq_s32(vreinterpretq_s32_u32(lo[r]), vshlq_n_s32::<8>(hi[r]));
+        let mut value = vaddvq_s32(sum);
+        if !FOUR && BLOCKS == 0 {
+            for i in blocks * 16..bytes {
+                value = value.wrapping_add(a[i] as i32 * rows[r][i] as i32);
+            }
+        }
+        value
+    })
+}
 
 /// Dot product of a prepared question with one copy (see `dot_u8_n`).
 #[inline]
@@ -508,6 +682,11 @@ pub fn dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
             return unsafe { avx2_dot_u8_i16_n(a, cs, blocks) };
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: row lengths were checked above and both byte-dot features are available.
+        return unsafe { byte_dot_i16::<N, false>(a, cs) };
+    }
     let mut out = [0i32; N];
     #[cfg(target_arch = "aarch64")]
     // SAFETY: every copy has n bytes (checked above) and loads stay below blocks * 16 <= n.
@@ -653,6 +832,11 @@ pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
             // SAFETY: AVX2 was checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
             return unsafe { avx2_dot_u4_i16_n(a, cs, nb) };
         }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: row lengths were checked above and both byte-dot features are available.
+        return unsafe { byte_dot_i16::<N, true>(a, cs) };
     }
     let mut out = [0i32; N];
     #[cfg(target_arch = "aarch64")]

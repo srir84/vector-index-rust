@@ -12,6 +12,7 @@ See playground/README.md.
 """
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -144,31 +145,46 @@ class Job:
         job = self.now
 
         def report(p):
-            job["progress"] = dict(p)
+            with self.lock:
+                job["progress"] = dict(p)
 
         def run():
             try:
-                job["result"] = fn(name, report=report, **kw)
-                job["state"] = "done"
+                res = fn(name, report=report, **kw)
+                with self.lock:
+                    job["result"] = res
+                    job["state"] = "done"
             except Exception as e:   # shown on the page
                 traceback.print_exc()
-                job["error"] = str(e)
-                job["state"] = "failed"
-            job["ended"] = time.time()
+                with self.lock:
+                    job["error"] = str(e)
+                    job["state"] = "failed"
+            with self.lock:
+                job["ended"] = time.time()
 
         threading.Thread(target=run, daemon=True).start()
 
     def view(self):
-        j = self.now
-        if not j:
-            return None
-        return {**j, "elapsed": (j.get("ended") or time.time()) - j["started"]}
+        with self.lock:
+            j = self.now
+            if not j:
+                return None
+            return {**j, "elapsed": (j.get("ended") or time.time()) - j["started"]}
 
 
-def handler(job):
+def handler(job, port):
     page = (Path(__file__).resolve().parent / "ui.html").read_bytes()
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    max_threads = max(1, (os.cpu_count() or 1) * 2)
 
     class H(BaseHTTPRequestHandler):
+        def check_host(self):
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self.send(403, {"error": "invalid Host header"})
+                return False
+            return True
+
         def send(self, code, body, kind="application/json"):
             if not isinstance(body, bytes):
                 body = json.dumps(body, default=str).encode()
@@ -180,6 +196,8 @@ def handler(job):
             self.wfile.write(body)
 
         def do_GET(self):
+            if not self.check_host():
+                return
             u = urlparse(self.path)
             a = {k: v[0] for k, v in parse_qs(u.query).items()}
             try:
@@ -194,32 +212,42 @@ def handler(job):
                 if u.path == "/api/info":
                     return self.send(200, lab.info(a.get("name", "")))
                 if u.path == "/api/question":
+                    if self.headers.get("X-Playground") != "1":
+                        return self.send(403, {"error": "missing X-Playground header"})
                     return self.send(200, lab.question(a.get("name", ""), int(a.get("i", 0)), float(a.get("target", 0.95))))
                 return self.send(404, {"error": "not found"})
             except (ValueError, FileNotFoundError) as e:
                 return self.send(400, {"error": str(e)})
 
         def do_POST(self):
+            if not self.check_host():
+                return
             # A page on another site cannot send this header to us without our leave, so it cannot start a 60 GB download.
             if self.headers.get("X-Playground") != "1":
                 return self.send(403, {"error": "missing X-Playground header"})
             u = urlparse(self.path)
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if size > 10_000:
-                    raise ValueError("request too big")
+                if size < 0 or size > 10_000:
+                    raise ValueError("invalid Content-Length")
                 body = json.loads(self.rfile.read(size) or b"{}")
                 name = lab.check_name(body.get("name"))
                 if u.path == "/api/download":
                     job.start("download", name, lab.download)
                 elif u.path == "/api/build":
                     threads = int(body["threads"]) if body.get("threads") else None
+                    if threads is not None and not (1 <= threads <= max_threads):
+                        raise ValueError(f"threads must be in 1..={max_threads}")
                     job.start("build", name, lab.build, threads=threads)
                 elif u.path == "/api/search":
                     targets = [float(t) for t in body.get("targets", [0.90, 0.95, 0.99])][:8]
                     sizes = [int(s) for s in body.get("list_sizes", [])][:8]
-                    job.start("search", name, lab.search, targets=targets, list_sizes=sizes,
-                              threads=int(body.get("threads") or 1))
+                    if any(s < 1 or s > 10_000 for s in sizes):
+                        raise ValueError("list_sizes entries must be in 1..=10000")
+                    threads = int(body.get("threads") or 1)
+                    if not (1 <= threads <= max_threads):
+                        raise ValueError(f"threads must be in 1..={max_threads}")
+                    job.start("search", name, lab.search, targets=targets, list_sizes=sizes, threads=threads)
                 else:
                     return self.send(404, {"error": "not found"})
                 return self.send(200, job.view())
@@ -235,7 +263,7 @@ def handler(job):
 
 
 def ui(port):
-    srv = ThreadingHTTPServer(("127.0.0.1", port), handler(Job()))
+    srv = ThreadingHTTPServer(("127.0.0.1", port), handler(Job(), port))
     print(f"open http://127.0.0.1:{port}/   (Ctrl-C to stop)", flush=True)
     try:
         srv.serve_forever()
