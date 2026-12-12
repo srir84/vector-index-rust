@@ -136,7 +136,7 @@ All building and pruning runs in the **build space**:
   - taking only the ones that reach a new way, from 8 candidates: -0.63.
 - **What it was not:** the start item never moved; leaving dead links in place changed little (-1.01); spot checks and learning from use changed nothing (-1.08).
 
-**Update (id, numbers):** delete without freeing the slot, then link the new numbers into the same slot. One change.
+**Update (id, numbers):** retire the old slot (via `delete_inner` into `pending_free`, so unvisited inbound edges never silently point at the new vector) and link the new numbers into a fresh slot. Counts as one change. *(Earlier parts 1–4 reused the same slot in place; see `crates/vindex/src/changes.rs`.)*
 
 **Every 3,000 changes:** redo the question links with the remembered training questions (when they are on). The learned effort table is kept; the change test showed it stays good.
 

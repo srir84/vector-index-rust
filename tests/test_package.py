@@ -252,3 +252,44 @@ def test_python_ergonomics_memory_budget_and_concurrency(tmp_path):
         for f in futs:
             f.result()
     assert len(loaded) == 240
+
+
+def test_pyi_stub_matches_runtime_defaults_and_surface():
+    """Enforce exact parity between crates/vindex-py/python/vindex/__init__.pyi and runtime Index."""
+    import ast
+    from pathlib import Path
+
+    pyi_path = Path(__file__).resolve().parent.parent / "crates" / "vindex-py" / "python" / "vindex" / "__init__.pyi"
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    index_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Index")
+    init_fn = next(n for n in index_cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+
+    assert init_fn.args.kwarg is None, "__init__.pyi must not use **kwargs escape hatch; list every setting"
+    stub_defaults = {
+        arg.arg: ast.literal_eval(default)
+        for arg, default in zip(init_fn.args.kwonlyargs, init_fn.args.kw_defaults)
+    }
+    runtime_defaults = vindex.Index(4).settings()
+    assert set(stub_defaults) == set(runtime_defaults), (
+        f"stub vs runtime setting keys differ: "
+        f"only_stub={set(stub_defaults) - set(runtime_defaults)}, "
+        f"only_runtime={set(runtime_defaults) - set(stub_defaults)}"
+    )
+    for key, rt_val in runtime_defaults.items():
+        st_val = stub_defaults[key]
+        if isinstance(rt_val, float):
+            assert isinstance(st_val, (int, float)) and abs(float(st_val) - rt_val) < 1e-6, (
+                f"setting {key!r}: stub default {st_val!r} != runtime {rt_val!r}"
+            )
+        else:
+            assert type(st_val) is type(rt_val) and st_val == rt_val, (
+                f"setting {key!r}: stub default {st_val!r} != runtime {rt_val!r}"
+            )
+
+    stub_members = {n.name for n in index_cls.body if isinstance(n, ast.FunctionDef) and not n.name.startswith("_")}
+    runtime_members = {name for name in dir(vindex.Index) if not name.startswith("_")}
+    assert stub_members == runtime_members, (
+        f"Index public surface mismatch: "
+        f"only_stub={stub_members - runtime_members}, "
+        f"only_runtime={runtime_members - stub_members}"
+    )

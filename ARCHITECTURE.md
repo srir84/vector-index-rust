@@ -33,7 +33,7 @@ flowchart LR
 vector-index-rust/
   crates/vindex/            core Rust library (no Python dependency)
     src/                    public API + pub(crate) internals
-    tests/adversarial.rs    black-box adversarial regression suite
+    tests/                  adversarial.rs + persist_gauntlet.rs (black-box & 14-file corruption suites)
     examples/               basic.rs (Day-0 + adapt_queries), kernels.rs
   crates/vindex-py/         PyO3 + maturin Python bindings (cp310-abi3)
     src/lib.rs              native extension module `_vindex`
@@ -46,13 +46,13 @@ vector-index-rust/
 
 ## Inside `crates/vindex`
 
-### Public modules
+### Core modules (`pub(crate)`, re-exported at crate root via `pub use`)
 | Module | Responsibility |
 |---|---|
 | `index` | Public `Index`, `Settings`, `Effort`, `Tune`, `Switch`, `Repair`, `AdaptReport`, `Memory`, `Stats`, `SearchOut` |
 | `metric` | Exact `float32` `Cos`/`Ip`/`L2` distances (`dot_n`, `l2sq_n`) with ARM NEON and runtime-dispatched x86_64 AVX-512F + AVX2+FMA kernels, bit-for-bit identical to `portable::dot`/`portable::l2sq` |
-| `codes` | SQ8 / SQ4 scalar quantization, zero-alloc query preparation (`i16`/`i8`/`f32`), and SIMD kernels (ARM NEON + runtime `dotprod` SDOT, x86_64 AVX-512F/BW/VNNI + AVX2+FMA) |
-| `persist` | Directory save/load (`meta.bin` written last, streamed `numbers.f32`, snapshot validation, `Numbers::Ram` or `Numbers::Ssd`) |
+| `codes` | SQ8 / SQ4 scalar quantization, zero-alloc query preparation (`i16`/`i8`/`f32`), and SIMD kernels (ARM NEON + runtime `dotprod`/`i8mm` `SDOT`/`UDOT`/`USDOT`, x86_64 AVX-512F/BW/VNNI + AVX2+FMA) |
+| `persist` | Atomic snapshot save/load (`snap-<tag>/` + `CURRENT` rename + exclusive `LOCK`, legacy flat v1/v2 read support, `LoadOptions { max_memory_bytes }`, `Numbers::Ram` or `Numbers::Ssd`) |
 | `audit` | Lagged-rate Bernoulli online spot checks (`SpotChecks`), mean + `p10` tail recall and confidence margins (`Estimate`) |
 | `usage` | Query counters, check quantiles, hardness bin distribution, and `bin_drift` |
 | `suggest` | Cached `Index::diagnostics()` health hints and `Index::suggest()` trial-backed rebuild recommendations |
@@ -63,10 +63,11 @@ vector-index-rust/
 | Module | Responsibility |
 |---|---|
 | `store` | Full `float32` vectors (`Store::Ram` or read-only `Store::Mapped` via `memmap2`) |
-| `graph` | Flat fixed-width adjacency array (`slots` per slot), alive bitmap, and optional extra edges for popular nodes |
-| `search` | Beam search (`walk`, `seed`), `SortedList`, generation-tagged `Visited`, and exact rerank (`finish_rerank`) |
+| `graph` | Flat fixed-width adjacency array (`slots` per slot), alive bitmap, and optional `Option<ExtraLinks>` for popular nodes |
+| `search` | Dual-heap beam search (`heap_walk_with<S, CHECK_ALIVE>`), 1-byte generation-tagged `Visited`, rolling prefetch, and exact partial top-k rerank (`finish_rerank`) |
 | `score` | 4-wide pipelined candidate evaluation (`CodeScore`, `FullScore`) with software prefetching |
 | `prefetch` | Cache-line prefetch hints (`prfm` on aarch64, `_mm_prefetch` on x86_64) |
+| `pod` | Sealed zero-copy byte-slice helpers for persistence |
 | `prune` | Vamana alpha-pruning (`prune`, `occludes`), with metric-aware signed occlusion checks (including negative `Metric::Ip` distances) |
 | `build` | Entry-point selection, growing parallel batches, out-edge linking, and back-edge pruning |
 | `qlinks` | OOD ratio check, RoarGraph-style query-guided edges, and popular-node extra links |
@@ -83,16 +84,16 @@ vector-index-rust/
 
 ## End-to-end trace: search (`Index::search` / `Index::search_here`)
 1. `Index::search` / `Index::search_here` -> `Index::search_batch` (`crates/vindex/src/index.rs`) validates query dimensions/finiteness, allocates the `SearchOut` batch arrays, and dispatches sequentially (`search_here`) or across the active Rayon pool (`search`).
-2. Each thread reuses a thread-local `Scratch` (`search.rs`: `Visited` generation array, `SortedList`, `Prepared` quantized query) so the inner graph walk allocates no working buffers in steady state.
+2. Each thread reuses a thread-local `Scratch` (`search.rs`: 1-byte `Visited` generation array, dual-heap frontier buffers, `Prepared` quantized query) so the inner graph walk allocates no working buffers in steady state.
 3. `codes.prepare(q, &mut s.prep)` (`codes.rs`) computes scaled query weights (`i16` by default) and `f64` offsets/norms.
-4. For `Effort::Target(t)`: stage 1 walks to `L1 = 10` (`search::walk`) to measure the 10th-candidate distance `z`, maps `z` to one of 8 difficulty bins via `effort.table_array()`, and continues the walk to `L2.max(k)`. For `Effort::List(l)`: walks directly to `l.max(k)` (clamped by graph capacity).
-5. Inside `walk`, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (ARM NEON/SDOT or x86_64 AVX-512F/BW/VNNI / AVX2+FMA).
+4. For `Effort::Target(t)`: stage 1 walks to `L1 = 10` (`heap_walk_with`) to measure the 10th-candidate distance `z`, maps `z` to one of 8 difficulty bins via the `Calibrated` snapshot under `RwLock`, and continues the walk to `L2.max(k)`. For `Effort::List(l)`: skips the effort lock and walks directly to `l.max(k)` (clamped by graph capacity).
+5. Inside the walk, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`, with rolling lookahead gated on `Score::wide_row()`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (ARM NEON/SDOT/i8mm or x86_64 AVX-512F/BW/VNNI / AVX2+FMA).
 6. `search::finish_rerank` re-scores the top `rerank.max(k)` candidates with exact `float32` vectors (`store.row` + `metric.distance_n`) and writes the final `k` external IDs and exact distances.
 7. If `track_usage` or `audit_budget > 0` is enabled, per-batch counters and lagged-rate Bernoulli spot-check samples merge once under the `monitor` mutex.
 
 ## How data sits in memory
 - **Graph links:** flat `Vec<u32>` of `capacity * slots` (`slots ≈ 1.3 * r`), plus `deg: Vec<u32>` and `alive: Vec<u8>`.
-- **Popular extra links:** empty unless clustered query workloads trigger them; flat `extra_at`/`extra_n`/`extra` arrays.
+- **Popular extra links:** `Graph::extra: Option<ExtraLinks>` (none unless clustered query workloads trigger them; flat `at`/`n`/`flat` arrays inside `ExtraLinks`).
 - **ID mapping:** `ext: Vec<u64>` (`u64::MAX` sentinel for dead/free slots) plus `slot_of: HashMap<u64, u32>`.
 - **Quantized codes:** flat `Vec<u8>` (`dim` bytes/item for SQ8, `dim.div_ceil(32) * 16` bytes/item for SQ4), plus per-dim `low`/`step` and L2 centered `norm2: Vec<f64>`.
 - **Full `float32` vectors:** either in RAM (`Store::Ram`) or memory-mapped from `numbers.f32` (`Store::Mapped`, read-only).
@@ -106,15 +107,9 @@ vector-index-rust/
 - **Pitfall when modifying `update()` or `delete()`:** never overwrite a slot in place on `update()` — inbound edges from other nodes would silently point to the new vector with stale pruning geometry. Always retire the old slot via `delete_inner` (`pending_free`) and allocate a fresh slot.
 
 ## Files on disk
-A saved index is a directory (little-endian binary + JSON):
-- `meta.bin`: versioned header (version 2 appends extensible `key=value` metadata; v1 folders still load). Written **last** so an incomplete save is never treated as valid; `load()` validates all sizes, slot bounds, `start`, and `free.u32` entries before allocating, and re-verifies `meta.bin` against concurrent modification.
-- `links.u32`, `degree.u32`, `alive.u8`, `ids.u64`, `free.u32`: graph and ID state.
-- `extra_n.u8`, `extra.u32`: popular-node extra links (present only when non-empty).
-- `codes.u8`: quantized codes (removed if saving a `code_bits=0` index over an existing folder).
-- `numbers.f32`: full `float32` vectors streamed directly to disk in slot order (zero extra full-dataset copy).
-- `train_q.f32`: training queries (kept only when query links are enabled; stale file removed otherwise).
-- `usage.json`, `checked_q.f32`: online usage stats and spot-check queries.
-- `tuning.json`: build-time self-tuning trial log (when `Tune::Auto` ran with training queries).
+A saved index is a directory using atomic snapshots (little-endian binary + JSON; legacy flat v1/v2 folders still load):
+- `LOCK` + `CURRENT` + `snap-<tag>/`: `save()` takes an exclusive `LOCK`, writes all files into a fresh immutable `snap-<tag>/` directory, fsyncs, and atomically renames `CURRENT.<tag>.tmp -> CURRENT` before pruning old snapshots (existing SSD readers remain isolated on their open descriptors). `load_with_options()` is lock-free, validates `CURRENT` (`^snap-[0-9a-f.]+$`, non-symlink), rejects FIFOs/symlinks (`O_NOFOLLOW | O_NONBLOCK`) and sparse files, and checks peak RAM against `LoadOptions { max_memory_bytes }` before allocating.
+- Inside `snap-<tag>/`: `meta.bin`, `links.u32`, `degree.u32`, `alive.u8`, `ids.u64`, `free.u32`, optional `extra_n.u8` + `extra.u32`, optional `codes.u8`, streamed `numbers.f32`, optional `train_q.f32`, `usage.json`, `checked_q.f32`, and optional `tuning.json`.
 
 ## Python package surface
 ```python
@@ -132,5 +127,5 @@ idx.save("folder"); ssd = vindex.Index.load("folder", vectors="ssd")
 
 ## Verification layers
 - **Rust unit tests** (`cargo test --release -p vindex`): bit-for-bit SIMD parity (`metric`, `codes`), graph/pruning invariants, persistence, mutations, tuning, and (under `--all-features`) research buckets.
-- **Rust black-box adversarial suite** ([`crates/vindex/tests/adversarial.rs`](crates/vindex/tests/adversarial.rs)): L2 origin shifts, tiny/huge vector scaling, unbiased audit sampling, large-`k` learned effort, SSD mutation rejection, corrupted `free.u32`, duplicate/reserved IDs, Day-0 + `adapt_queries`.
-- **Python integration & wheel smoke tests** ([`tests/test_package.py`](tests/test_package.py), [`tools/smoke_test_wheel.py`](tools/smoke_test_wheel.py)): 1D/2D search, type stubs & packaging checks, recall@10 >= 0.90 across `cos`/`ip`/`l2`, `cp310-abi3` wheel verification.
+- **Rust adversarial & persistence suites** ([`crates/vindex/tests/adversarial.rs`](crates/vindex/tests/adversarial.rs), [`crates/vindex/tests/persist_gauntlet.rs`](crates/vindex/tests/persist_gauntlet.rs)): L2 origin shifts, tiny/huge vector scaling, unbiased audit sampling, large-`k` learned effort, SSD mutation rejection, 14-file corruption gauntlet, `CURRENT` traversal, FIFO/symlink/sparse rejection, read-only `0555`/`0444` loads, and multi-threaded stress.
+- **Python integration, contract & wheel smoke tests** ([`tests/test_package.py`](tests/test_package.py), [`tests/test_tools_smoke.py`](tests/test_tools_smoke.py), [`tools/smoke_test_wheel.py`](tools/smoke_test_wheel.py)): 1D/2D search, `.pyi` stub-to-runtime parity, `unsafe_code` allowlist & sealed-module guards, HTTP server security guards, recall@10 >= 0.90 across `cos`/`ip`/`l2`, `cp310-abi3` wheel verification.

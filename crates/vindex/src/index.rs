@@ -304,7 +304,7 @@ impl SearchOut {
 }
 
 /// Facts about the index, for checking.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
     pub items: usize,
     pub start: u32,

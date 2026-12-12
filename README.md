@@ -158,6 +158,8 @@ validate/ tools/    reproducible validation checks & report/chart generators
 | to install and use it (Python & Rust) | [docs/GUIDE.md](https://github.com/srir84/vector-index-rust/blob/main/docs/GUIDE.md), [playground/README.md](https://github.com/srir84/vector-index-rust/blob/main/playground/README.md) |
 | codebase orientation & data layout | [ARCHITECTURE.md](https://github.com/srir84/vector-index-rust/blob/main/ARCHITECTURE.md) |
 | how it works in standard ANN terms | [docs/HOW-IT-WORKS.md](https://github.com/srir84/vector-index-rust/blob/main/docs/HOW-IT-WORKS.md), [docs/DESIGN.md](https://github.com/srir84/vector-index-rust/blob/main/docs/DESIGN.md) |
+| M3 Max paired search benchmarks | [docs/M3-PERFORMANCE.md](https://github.com/srir84/vector-index-rust/blob/main/docs/M3-PERFORMANCE.md) |
+| security policy & trust boundaries | [SECURITY.md](https://github.com/srir84/vector-index-rust/blob/main/SECURITY.md) |
 | every benchmark number and caveat | [docs/BENCHMARK.md](https://github.com/srir84/vector-index-rust/blob/main/docs/BENCHMARK.md), and [the results page](https://srir84.github.io/vector-index-rust/page/results.html) |
 | release notes & version history | [CHANGELOG.md](https://github.com/srir84/vector-index-rust/blob/main/CHANGELOG.md) |
 | the 5-part research archive & write-up | [docs/research/README.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/README.md), [docs/research/WRITE-UP.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/WRITE-UP.md), [docs/research/REPORT.md](https://github.com/srir84/vector-index-rust/blob/main/docs/research/REPORT.md) |

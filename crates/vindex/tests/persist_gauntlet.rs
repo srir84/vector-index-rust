@@ -69,13 +69,18 @@ fn persistence_corruption_gauntlet_never_panics_or_ooms() {
     );
 
     // 2. CURRENT path-traversal & symlink attacks must fail cleanly (never fall back to flat files).
+    // Place a valid sibling index outside `work` so `../<sibling>` proves pointer validation fired (not NotFound).
     let work = tmp_dir("current-attacks");
-    for bad in ["../outside", "snap-abc/../../etc", "meta.bin", "snap-BADUPPER", "snap-", "\0bad"] {
+    let sibling_outside = tmp_dir("valid-outside");
+    idx.save(&sibling_outside).unwrap();
+    let sibling_rel = format!("../{}", sibling_outside.file_name().unwrap().to_str().unwrap());
+    for bad in [sibling_rel.as_str(), "../outside", "snap-abc/../../etc", "meta.bin", "snap-BADUPPER", "snap-", "\0bad"] {
         let _ = fs::remove_dir_all(&work);
         idx.save(&work).unwrap();
         fs::write(work.join("CURRENT"), bad).unwrap();
         assert!(Index::load(&work, Numbers::Ram).is_err(), "CURRENT={bad:?} must be rejected");
     }
+    let _ = fs::remove_dir_all(&sibling_outside);
     #[cfg(unix)]
     {
         let _ = fs::remove_dir_all(&work);
@@ -85,6 +90,53 @@ fn persistence_corruption_gauntlet_never_panics_or_ooms() {
         fs::rename(&real, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &real).unwrap();
         assert!(Index::load(&work, Numbers::Ram).is_err(), "symlinked snap dir must be rejected");
+
+        // Named pipe (FIFO) in place of meta.bin must fail immediately via O_NONBLOCK without hanging.
+        let _ = fs::remove_dir_all(&work);
+        idx.save(&work).unwrap();
+        let fifo_meta = active_snapshot_dir(&work).join("meta.bin");
+        fs::remove_file(&fifo_meta).unwrap();
+        let mk = std::process::Command::new("mkfifo").arg(&fifo_meta).status().unwrap();
+        assert!(mk.success(), "mkfifo failed");
+        let t0 = std::time::Instant::now();
+        assert!(Index::load(&work, Numbers::Ram).is_err(), "FIFO meta.bin must be rejected cleanly");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "FIFO load must not block");
+
+        // Strictly read-only directory (0555 dirs + 0444 files) must load cleanly with zero mutations.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::remove_dir_all(&work);
+        idx.save(&work).unwrap();
+        let ro_snap = active_snapshot_dir(&work);
+        for entry in fs::read_dir(&ro_snap).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+        fs::set_permissions(work.join("CURRENT"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_res = Index::load(&work, Numbers::Ram);
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in fs::read_dir(&ro_snap).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        fs::set_permissions(work.join("CURRENT"), fs::Permissions::from_mode(0o644)).unwrap();
+        let ro_loaded = ro_res.expect("read-only 0555/0444 folder must load cleanly");
+        assert_eq!(ro_loaded.stats(), idx.stats());
+
+        // Sparse payload (>= 16 MiB logical length with ~0 allocated blocks) must be rejected cleanly.
+        let _ = fs::remove_dir_all(&work);
+        idx.save(&work).unwrap();
+        let sp_snap = active_snapshot_dir(&work);
+        let sp_file = fs::OpenOptions::new().write(true).truncate(true).open(sp_snap.join("numbers.f32")).unwrap();
+        sp_file.set_len(16 << 20).unwrap();
+        drop(sp_file);
+        assert!(Index::load(&work, Numbers::Ram).is_err(), "sparse numbers.f32 must be rejected");
     }
 
     // 3. Invalid semantic usage.json payloads must be rejected cleanly.
@@ -209,8 +261,9 @@ fn concurrent_search_audit_relearn_save_and_ssd_reader_isolation() {
     assert_eq!(after_old.dists.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                expected_old.dists.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 
-    // Fresh load from `dir` succeeds cleanly.
+    // Fresh load from `dir` succeeds cleanly with full Stats parity (not just `.items`).
     let reloaded = Index::load(&dir, Numbers::Ram).unwrap();
     assert_eq!(reloaded.len(), shared.len());
+    assert_eq!(reloaded.stats(), shared.stats());
     let _ = fs::remove_dir_all(&dir);
 }
