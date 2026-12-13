@@ -163,6 +163,28 @@ impl Graph {
         }
     }
 
+    /// Resize slot capacity up or down (used by `compact()` after live slots are packed into `0..live`).
+    pub fn resize_to(&mut self, capacity: usize) {
+        let shrinking = capacity < self.capacity();
+        self.nbrs.resize(capacity * self.slots, 0);
+        self.deg.resize(capacity, 0);
+        self.alive.resize(capacity, 0);
+        if let Some(ex) = &mut self.extra {
+            ex.at.resize(capacity, 0);
+            ex.n.resize(capacity, 0);
+            if shrinking {
+                ex.at.shrink_to_fit();
+                ex.n.shrink_to_fit();
+                ex.flat.shrink_to_fit();
+            }
+        }
+        if shrinking {
+            self.nbrs.shrink_to_fit();
+            self.deg.shrink_to_fit();
+            self.alive.shrink_to_fit();
+        }
+    }
+
     /// How many alive items link to each item.
     pub fn in_degrees(&self, n_used: usize) -> Vec<u32> {
         let mut indeg = vec![0u32; self.capacity()];

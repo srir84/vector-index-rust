@@ -44,12 +44,12 @@ impl Index {
         let (used, alive) = (self.n_used, self.slot_of.len());
         let links_on = self.train_q.is_some();
 
-        // slots holding deleted items
-        let empty = used.saturating_sub(alive);
+        // slots holding deleted items (exclude the single dead sentinel slot kept on a compacted-empty index)
+        let empty = if alive == 0 { used.saturating_sub(1) } else { used.saturating_sub(alive) };
         if used > 0 && empty as f64 >= EMPTY_SHARE * used as f64 {
             let per = self.memory().total as f64 / used as f64;
             out.push(note(
-                "Rebuild to free memory.".into(),
+                "Call compact() (or rebuild) to free memory.".into(),
                 format!("{empty} of {used} slots ({:.0}%) hold deleted items: about {:.0} MB that adds will only partly reuse.",
                         100.0 * empty as f64 / used as f64, empty as f64 * per / 1e6),
             ));

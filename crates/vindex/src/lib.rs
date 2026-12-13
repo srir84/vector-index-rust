@@ -109,6 +109,7 @@ pub(crate) mod tune;
 pub(crate) mod usage;
 
 pub use audit::{Checked, Estimate};
+pub use changes::CompactReport;
 pub use index::{
     AdaptReport, BuildSpaceKind, Effort, Error, Index, Memory, Repair, Result, SearchOut, Settings,
     SpotReport, Stats, Switch, Tune,

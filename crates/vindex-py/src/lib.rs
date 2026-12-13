@@ -106,6 +106,15 @@ fn id_of(id: i64) -> PyResult<u64> {
     u64::try_from(id).map_err(|_| PyValueError::new_err("ids must be non-negative"))
 }
 
+fn extract_ids_u64(py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    let raw = extract_c_1d::<i64>(py, ids, "int64", "ids")?;
+    let mut out = Vec::with_capacity(raw.len());
+    for id in raw {
+        out.push(id_of(id)?);
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "research")]
 mod research {
     use super::*;
@@ -863,6 +872,91 @@ impl PyIndex {
         py.detach(|| self.write()?.update(id, &v).map_err(to_py))
     }
 
+    /// Add a batch of new items in parallel under a single write lock.
+    /// Validates all IDs and vectors up front so invalid input leaves the index unchanged.
+    #[pyo3(signature = (ids, x, threads=None))]
+    fn add_batch(&self, py: Python<'_>, ids: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>, threads: Option<usize>) -> PyResult<()> {
+        let id_vec = extract_ids_u64(py, ids)?;
+        let (rows, cols, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        if rows != id_vec.len() {
+            return Err(PyValueError::new_err(format!("ids has {} entries; x has {} rows", id_vec.len(), rows)));
+        }
+        if rows > 0 || cols != 0 {
+            self.check_cols(cols, "x")?;
+        }
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        py.detach(|| {
+            let mut g = self.write()?;
+            let inner: &mut ::vindex::Index = &mut g;
+            match pool {
+                Some(p) => p.install(|| inner.add_batch(&id_vec, &xv)),
+                None => inner.add_batch(&id_vec, &xv),
+            }
+            .map_err(to_py)
+        })
+    }
+
+    /// Delete a batch of existing items under a single write lock with immediate neighbor repair.
+    fn delete_batch(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id_vec = extract_ids_u64(py, ids)?;
+        py.detach(|| self.write()?.delete_batch(&id_vec).map_err(to_py))
+    }
+
+    /// Insert new items and replace existing items in one validated parallel batch under a single write lock.
+    #[pyo3(signature = (ids, x, threads=None))]
+    fn upsert_batch(&self, py: Python<'_>, ids: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>, threads: Option<usize>) -> PyResult<()> {
+        let id_vec = extract_ids_u64(py, ids)?;
+        let (rows, cols, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        if rows != id_vec.len() {
+            return Err(PyValueError::new_err(format!("ids has {} entries; x has {} rows", id_vec.len(), rows)));
+        }
+        if rows > 0 || cols != 0 {
+            self.check_cols(cols, "x")?;
+        }
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        py.detach(|| {
+            let mut g = self.write()?;
+            let inner: &mut ::vindex::Index = &mut g;
+            match pool {
+                Some(p) => p.install(|| inner.upsert_batch(&id_vec, &xv)),
+                None => inner.upsert_batch(&id_vec, &xv),
+            }
+            .map_err(to_py)
+        })
+    }
+
+    /// Reclaim tombstone slots, strip dead links, renumber in BFS order, shrink memory, and recalibrate effort.
+    #[pyo3(signature = (threads=None))]
+    fn compact<'py>(&self, py: Python<'py>, threads: Option<usize>) -> PyResult<Bound<'py, PyDict>> {
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        let rep = py.detach(|| {
+            let mut g = self.write()?;
+            let inner: &mut ::vindex::Index = &mut g;
+            match pool {
+                Some(p) => p.install(|| inner.compact()),
+                None => inner.compact(),
+            }
+            .map_err(to_py)
+        })?;
+        let d = PyDict::new(py);
+        d.set_item("live_items", rep.live_items)?;
+        d.set_item("reclaimed_slots", rep.reclaimed_slots)?;
+        d.set_item("old_capacity", rep.old_capacity)?;
+        d.set_item("new_capacity", rep.new_capacity)?;
+        d.set_item("unreachable", rep.unreachable)?;
+        d.set_item("effort_relearned", rep.effort_relearned)?;
+        Ok(d)
+    }
+
     /// Calibrate the effort table from training queries on the current live items.
     #[pyo3(signature = (train_queries=None, *, train_questions=None, threads=None))]
     fn learn_effort(
@@ -941,6 +1035,18 @@ impl PyIndex {
         d.set_item("extra_links", s.extra_links)?;
         d.set_item("changes", changes)?;
         d.set_item("slots_used", slots_used)?;
+        let tombstone_frac = if s.items == 0 {
+            if slots_used <= 1 {
+                0.0
+            } else {
+                (slots_used - 1) as f64 / slots_used as f64
+            }
+        } else if slots_used > 0 {
+            slots_used.saturating_sub(s.items) as f64 / slots_used as f64
+        } else {
+            0.0
+        };
+        d.set_item("tombstone_frac", tombstone_frac)?;
         Ok(d)
     }
 

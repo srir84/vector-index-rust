@@ -371,3 +371,83 @@ def test_simd_backend_and_concurrent_saves_with_searches(tmp_path):
 
     reloaded = vindex.Index.load(folder, vectors="ram")
     assert len(reloaded) == 300
+
+
+def test_batch_mutations_and_compact(tmp_path):
+    """Verify add_batch, delete_batch, upsert_batch, compact(), tombstone_frac, and SSD rejection."""
+    rng = np.random.default_rng(71)
+    x = rng.standard_normal((400, 16), dtype=np.float32)
+    tq = rng.standard_normal((120, 16), dtype=np.float32)
+    idx = vindex.Index(16, metric="cos", tune="off", cleanup_batch=10_000)
+    idx.build(x, train_queries=tq)
+
+    # Atomic rejection on bad batch inputs
+    with pytest.raises(ValueError):
+        idx.add_batch(np.array([1000, 0], dtype=np.int64), rng.standard_normal((2, 16), dtype=np.float32))
+    with pytest.raises(ValueError):
+        idx.add_batch(np.array([1000, 1001], dtype=np.int64), rng.standard_normal((3, 16), dtype=np.float32))
+    with pytest.raises(ValueError):
+        idx.delete_batch(np.array([0, 999_999], dtype=np.int64))
+    with pytest.raises(ValueError):
+        idx.upsert_batch(np.array([5, 5], dtype=np.int64), rng.standard_normal((2, 16), dtype=np.float32))
+    assert len(idx) == 400
+
+    # Batch add + delete + upsert
+    add_ids = np.arange(1000, 1050, dtype=np.int64)
+    add_x = rng.standard_normal((50, 16), dtype=np.float32)
+    idx.add_batch(add_ids, add_x, threads=2)
+    assert len(idx) == 450
+
+    del_ids = np.arange(0, 300, dtype=np.int64)
+    idx.delete_batch(del_ids)
+    assert len(idx) == 150
+    assert idx.stats()["tombstone_frac"] > 0.5
+
+    probe = np.zeros(16, dtype=np.float32)
+    probe[0] = 1.0
+    up_ids = np.array([350, 2000], dtype=np.int64)
+    up_x = np.vstack([probe, rng.standard_normal(16, dtype=np.float32)]).astype(np.float32)
+    idx.upsert_batch(up_ids, up_x, threads=2)
+    assert len(idx) == 151
+
+    # Compact reclaims tombstones, drops tombstone_frac to 0, and preserves searchability + save/load
+    mem_before = idx.memory()["total_bytes"]
+    rep = idx.compact(threads=2)
+    assert rep["live_items"] == 151
+    # 450 slots used before upsert; upsert recycled 2 of the 301 tombstones without growing n_used -> 299 reclaimed.
+    assert rep["reclaimed_slots"] == 299
+    assert rep["new_capacity"] < rep["old_capacity"]
+    assert rep["unreachable"] == 0
+    assert rep["effort_relearned"] is False
+    assert idx.stats()["tombstone_frac"] == 0.0
+    assert idx.memory()["total_bytes"] < mem_before
+
+    ids, _, _ = idx.search(probe, k=5, target=0.95)
+    assert int(ids[0]) == 350
+    assert all(int(i) not in set(del_ids.tolist()) for i in ids)
+
+    # Read-only SSD mode cleanly rejects batch mutations and compact
+    folder = tmp_path / "compacted"
+    idx.save(folder)
+    ssd = vindex.Index.load(folder, vectors="ssd")
+    assert len(ssd) == 151
+    with pytest.raises(ValueError, match="SSD"):
+        ssd.add_batch(np.array([9999], dtype=np.int64), rng.standard_normal((1, 16), dtype=np.float32))
+    with pytest.raises(ValueError, match="SSD"):
+        ssd.delete_batch(np.array([350], dtype=np.int64))
+    with pytest.raises(ValueError, match="SSD"):
+        ssd.upsert_batch(np.array([350], dtype=np.int64), rng.standard_normal((1, 16), dtype=np.float32))
+    with pytest.raises(ValueError, match="SSD"):
+        ssd.compact()
+
+    # Delete-all + compact drops tombstone_frac to 0.0 (no infinite compact loop) and saves/loads cleanly
+    surviving = np.concatenate([np.arange(300, 400, dtype=np.int64), np.arange(1000, 1050, dtype=np.int64), np.array([2000], dtype=np.int64)])
+    idx.delete_batch(surviving)
+    assert len(idx) == 0
+    empty_rep = idx.compact()
+    assert empty_rep["live_items"] == 0
+    assert idx.stats()["tombstone_frac"] == 0.0
+    assert idx.compact()["reclaimed_slots"] == 0
+    empty_folder = tmp_path / "compacted_empty"
+    idx.save(empty_folder)
+    assert len(vindex.Index.load(empty_folder, vectors="ram")) == 0

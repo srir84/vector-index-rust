@@ -1222,7 +1222,7 @@ impl Index {
     }
 
     /// The 1-byte copies of every item (DESIGN.md section 3); their scale comes from the items in the index now.
-    fn make_codes(&mut self) {
+    pub(crate) fn make_codes(&mut self) {
         let alive: Vec<usize> = (0..self.n_used).filter(|&u| self.graph.is_alive(u)).collect();
         let mut c = Codes::train_bits(alive.iter().map(|&u| self.store.row(u)), self.dim, self.metric, self.graph.capacity(),
                                       self.s.code_bits);
@@ -1602,7 +1602,7 @@ impl Index {
     /// wire each duplicate group into a directed ring, ensure an exact-zero `Metric::Ip` row is linked from
     /// `start` when present, and bridge any remaining disconnected components via spanning-tree-protected BFS.
     /// Returns `(class_of, class_reps, remaining_unreachable)`.
-    fn repair_duplicates_and_reachability(&mut self) -> (Vec<u32>, Vec<u32>, usize) {
+    pub(crate) fn repair_duplicates_and_reachability(&mut self) -> (Vec<u32>, Vec<u32>, usize) {
         let n = self.n_used;
         if n == 0 {
             return (Vec::new(), Vec::new(), 0);
@@ -1782,11 +1782,13 @@ impl Index {
         };
         mark_component(self.start, u32::MAX, &self.graph, &mut seen, &mut tree_parent, &mut reachable, &mut queue);
 
+        let mut any_unreached = false;
         if !reachable.is_empty() {
             for u in 0..n {
                 if !self.graph.is_alive(u) || seen[u] {
                     continue;
                 }
+                any_unreached = true;
                 let u32_id = u as u32;
                 let u_row = self.store.row(u);
                 let step = (reachable.len() / 32).max(1);
@@ -1817,6 +1819,10 @@ impl Index {
                 }
             }
         }
+        // If the initial BFS already visited every alive slot without modifying any edge, skip the second BFS.
+        if !any_unreached {
+            return 0;
+        }
 
         // Fresh verification BFS from `start` so the returned unreachable count can never lie.
         seen.fill(false);
@@ -1840,7 +1846,7 @@ impl Index {
     /// Progressive 2-stage sampling: evaluates 32 distinct-class probes first (fast-exiting on clean data) and
     /// expands to 128 probes only if ambiguous or failing without re-evaluating the first 32 probes.
     /// Returns `(probes_used, initial_recall, initial_zero_hits, fallback_label, codec_repaired)`.
-    fn check_codec_fidelity(&mut self, class_of: &[u32], mut class_reps: Vec<u32>) -> (usize, f64, f64, Option<&'static str>, bool) {
+    pub(crate) fn check_codec_fidelity(&mut self, class_of: &[u32], mut class_reps: Vec<u32>) -> (usize, f64, f64, Option<&'static str>, bool) {
         const FAST_PROBES: usize = 32;
         const MAX_PROBES: usize = 128;
         const MAX_REF: usize = 16_384;
@@ -3279,16 +3285,16 @@ mod tests {
             idx.check_invariants();
             let mut next_id = n0 as u64;
 
-            for step in 0..90 {
-                let op = rng.below(10);
+            for step in 0..100 {
+                let op = rng.below(14);
                 match op {
-                    0..=2 => {
+                    0..=1 => {
                         let v = rand_vec(&mut rng);
                         idx.add(next_id, &v).unwrap();
                         live.insert(next_id, v);
                         next_id += 1;
                     }
-                    3..=4 => {
+                    2..=3 => {
                         if !live.is_empty() {
                             let keys: Vec<u64> = live.keys().copied().collect();
                             let pick = keys[rng.below(keys.len() as u64) as usize];
@@ -3296,7 +3302,7 @@ mod tests {
                             live.remove(&pick);
                         }
                     }
-                    5 => {
+                    4 => {
                         if !live.is_empty() {
                             let keys: Vec<u64> = live.keys().copied().collect();
                             let pick = keys[rng.below(keys.len() as u64) as usize];
@@ -3305,7 +3311,63 @@ mod tests {
                             live.insert(pick, v);
                         }
                     }
+                    5 => {
+                        let cnt = (rng.below(6) as usize) + 1;
+                        let mut b_ids = Vec::with_capacity(cnt);
+                        let mut b_x = Vec::with_capacity(cnt * d);
+                        for _ in 0..cnt {
+                            let v = rand_vec(&mut rng);
+                            b_ids.push(next_id);
+                            b_x.extend_from_slice(&v);
+                            live.insert(next_id, v);
+                            next_id += 1;
+                        }
+                        idx.add_batch(&b_ids, &b_x).unwrap();
+                    }
                     6 => {
+                        if live.len() >= 2 {
+                            let mut keys: Vec<u64> = live.keys().copied().collect();
+                            keys.sort_unstable();
+                            let cnt = (rng.below(4) as usize + 1).min(keys.len());
+                            let mut del = Vec::with_capacity(cnt);
+                            for _ in 0..cnt {
+                                let pos = rng.below(keys.len() as u64) as usize;
+                                let id = keys.swap_remove(pos);
+                                live.remove(&id);
+                                del.push(id);
+                            }
+                            idx.delete_batch(&del).unwrap();
+                        }
+                    }
+                    7 => {
+                        let mut keys: Vec<u64> = live.keys().copied().collect();
+                        keys.sort_unstable();
+                        let n_upd = (rng.below(3) as usize).min(keys.len());
+                        let n_add = (rng.below(3) as usize) + 1;
+                        let mut u_ids = Vec::with_capacity(n_upd + n_add);
+                        let mut u_x = Vec::with_capacity((n_upd + n_add) * d);
+                        for _ in 0..n_upd {
+                            let pos = rng.below(keys.len() as u64) as usize;
+                            let id = keys.swap_remove(pos);
+                            let v = rand_vec(&mut rng);
+                            u_ids.push(id);
+                            u_x.extend_from_slice(&v);
+                            live.insert(id, v);
+                        }
+                        for _ in 0..n_add {
+                            let v = rand_vec(&mut rng);
+                            u_ids.push(next_id);
+                            u_x.extend_from_slice(&v);
+                            live.insert(next_id, v);
+                            next_id += 1;
+                        }
+                        idx.upsert_batch(&u_ids, &u_x).unwrap();
+                    }
+                    8 => {
+                        let rep = idx.compact().unwrap();
+                        assert_eq!(rep.live_items, live.len());
+                    }
+                    9..=10 => {
                         let q = rand_vec(&mut rng);
                         let k = [1, 5, 10, 20][rng.below(4) as usize];
                         let eff = if rng.below(2) == 0 && idx.has_learned_effort() {
@@ -3324,14 +3386,16 @@ mod tests {
                         }
                         assert!(hits.windows(2).all(|w| w[0].1 <= w[1].1 + 1e-6), "unsorted hits at step {step}");
                     }
-                    7 => {
+                    11 => {
                         let _ = idx.audit();
                         let _ = idx.relearn_effort();
                         let _ = idx.diagnostics();
                     }
-                    8 => {
-                        let q_batch: Vec<f32> = (0..30).flat_map(|_| rand_vec(&mut rng)).collect();
-                        let _ = idx.adapt_queries(&q_batch).unwrap();
+                    12 => {
+                        if !live.is_empty() {
+                            let q_batch: Vec<f32> = (0..30).flat_map(|_| rand_vec(&mut rng)).collect();
+                            let _ = idx.adapt_queries(&q_batch).unwrap();
+                        }
                     }
                     _ => {
                         let _ = std::fs::remove_dir_all(&dir);

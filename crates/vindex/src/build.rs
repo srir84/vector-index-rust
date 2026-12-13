@@ -58,6 +58,11 @@ pub fn out_links_batch(g: &Graph, sp: &BuildSpace, start: u32, items: &[u32], l:
 /// Give every item a new item links to a link back. A list that grows past the slots is pruned back to `r`,
 /// with its current alive links plus the new ones as candidates. Lists are worked out in parallel, then written.
 pub fn back_links(g: &mut Graph, sp: &BuildSpace, new_items: &[u32], r: usize, alpha: f32) {
+    let _ = back_links_tracked(g, sp, new_items, r, alpha);
+}
+
+/// Same as [`back_links`], returning `true` iff pruning evicted at least one previously-alive edge.
+pub(crate) fn back_links_tracked(g: &mut Graph, sp: &BuildSpace, new_items: &[u32], r: usize, alpha: f32) -> bool {
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     for &u in new_items {
         for &t in g.links(u as usize) {
@@ -78,26 +83,31 @@ pub fn back_links(g: &mut Graph, sp: &BuildSpace, new_items: &[u32], r: usize, a
     }
     let slots = g.slots;
     let gr: &Graph = g;
-    let lists: Vec<(u32, Vec<u32>)> = groups
+    let lists: Vec<(u32, Vec<u32>, bool)> = groups
         .par_iter()
         .map_init(|| (PruneScratch::default(), Vec::<f32>::new()), |(ps, md), &(t, a, b)| {
             let mut merged: Vec<u32> = gr.links(t as usize).iter().copied().filter(|&x| gr.is_alive(x as usize)).collect();
+            let prev_alive = merged.len();
             for &(_, s) in &pairs[a..b] {
                 if s != t && !merged.contains(&s) {
                     merged.push(s);
                 }
             }
             if merged.len() <= slots {
-                return (t, merged);
+                return (t, merged, false);
             }
             md.clear();
             md.extend(merged.iter().map(|&x| sp.dist(t, x)));
             let mut out = Vec::with_capacity(r);
             prune(sp, &merged, md, r, alpha, &[], &mut out, ps);
-            (t, out)
+            let evicted_existing = merged[..prev_alive].iter().any(|x| !out.contains(x));
+            (t, out, evicted_existing)
         })
         .collect();
-    for (t, l) in lists {
+    let mut any_evicted = false;
+    for (t, l, evicted) in lists {
+        any_evicted |= evicted;
         g.set_links(t as usize, &l);
     }
+    any_evicted
 }

@@ -60,7 +60,8 @@ impl Index {
                 }
             }
         }
-        order.extend((0..n as u32).filter(|&u| !seen[u as usize]));
+        order.extend((0..n as u32).filter(|&u| !seen[u as usize] && self.graph.is_alive(u as usize)));
+        order.extend((0..n as u32).filter(|&u| !seen[u as usize] && !self.graph.is_alive(u as usize)));
         let mut new_of = vec![0u32; n];
         for (new, &old) in order.iter().enumerate() {
             new_of[old as usize] = new as u32;
@@ -88,6 +89,7 @@ impl Index {
             for v in &mut self.graph.nbrs[u * s..u * s + k] {
                 *v = new_of[*v as usize];
             }
+            self.graph.nbrs[u * s + k..(u + 1) * s].fill(0);
         }
         if let Some(c) = &mut self.codes {
             let rb = c.row_bytes();
@@ -97,7 +99,14 @@ impl Index {
             }
         }
         permute_rows(&mut self.ext, 1, &order);
-        self.slot_of = (0..n).filter(|&u| self.graph.is_alive(u) && self.ext[u] != NO_ID).map(|u| (self.ext[u], u as u32)).collect();
+        let live_cap = self.slot_of.len();
+        let mut slot_of = std::collections::HashMap::with_capacity(live_cap);
+        for u in 0..n {
+            if self.graph.is_alive(u) && self.ext[u] != NO_ID {
+                slot_of.insert(self.ext[u], u as u32);
+            }
+        }
+        self.slot_of = slot_of;
         for f in self.free.iter_mut().chain(self.pending_free.iter_mut()) {
             *f = new_of[*f as usize];
         }
