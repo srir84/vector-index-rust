@@ -1359,6 +1359,15 @@ mod tests {
             }
             #[cfg(target_arch = "x86_64")]
             {
+                if matches!(std::env::var("VINDEX_REQUIRE_AVX512").as_deref(), Ok("1" | "true")) {
+                    assert!(
+                        std::arch::is_x86_feature_detected!("avx512f")
+                            && std::arch::is_x86_feature_detected!("avx512bw")
+                            && std::arch::is_x86_feature_detected!("avx512vnni")
+                            && std::arch::is_x86_feature_detected!("fma"),
+                        "VINDEX_REQUIRE_AVX512 is set, but AVX-512F+BW+VNNI+FMA was not detected"
+                    );
+                }
                 let blocks = n / LANES;
                 let want_f: [f32; 4] = std::array::from_fn(|j| {
                     let mut s = portable_u8_blocks(&af, &cs[j], blocks);
@@ -1394,6 +1403,68 @@ mod tests {
                 }
             }
             let _ = &af;
+        }
+
+        // Direct oracle checks for 4-bit (SQ4) packed kernels across all SIMD backends,
+        // including wide signed i16 coefficients and max-nibble (0xFF) rows to catch saturation regressions.
+        for nb in [0usize, 16, 32, 48, 64, 128] {
+            for wide in [false, true] {
+                let a4: Vec<i16> = if wide {
+                    (0..nb * 2).map(|i| if i % 2 == 0 { 30_000 } else { -30_000 }).collect()
+                } else {
+                    (0..nb * 2).map(|_| (r.below(65) as i16) - 32).collect()
+                };
+                let cs4: Vec<Vec<u8>> = if wide {
+                    vec![
+                        vec![0xFFu8; nb],
+                        vec![0xF0u8; nb],
+                        vec![0x0Fu8; nb],
+                        (0..nb).map(|_| r.below(256) as u8).collect(),
+                    ]
+                } else {
+                    (0..4).map(|_| (0..nb).map(|_| r.below(256) as u8).collect()).collect()
+                };
+                let refs4 = [&cs4[0][..], &cs4[1][..], &cs4[2][..], &cs4[3][..]];
+                let want4: [i32; 4] = std::array::from_fn(|j| {
+                    let mut s = 0i64;
+                    for i in 0..nb * 2 {
+                        let (block, w) = (i / 32, i % 32);
+                        let byte = cs4[j][block * 16 + w % 16];
+                        let nibble = if w < 16 { byte & 0x0F } else { byte >> 4 } as i64;
+                        s += a4[i] as i64 * nibble;
+                    }
+                    s as i32
+                });
+                assert_eq!(dot_u4_i16_n(&a4, refs4), want4, "dot_u4_i16_n nb={nb} wide={wide}");
+
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+                    // SAFETY: i8mm + dotprod checked above; nb is a multiple of 16 and a4.len() == 2 * nb.
+                    let got = unsafe { byte_dot_i16::<4, true>(&a4, refs4) };
+                    assert_eq!(got, want4, "byte_dot_i16<4,true> nb={nb} wide={wide}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: avx2 checked above; nb is a multiple of 16 and a4.len() == 2 * nb.
+                        let got = unsafe { avx2_dot_u4_i16_n(&a4, refs4, nb) };
+                        assert_eq!(got, want4, "avx2_dot_u4_i16_n nb={nb} wide={wide}");
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+                        // SAFETY: avx512f + bw checked above; nb is a multiple of 16 and a4.len() == 2 * nb.
+                        let got = unsafe { avx512bw_dot_u4_i16_n(&a4, refs4, nb) };
+                        assert_eq!(got, want4, "avx512bw_dot_u4_i16_n nb={nb} wide={wide}");
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f")
+                        && std::arch::is_x86_feature_detected!("avx512bw")
+                        && std::arch::is_x86_feature_detected!("avx512vnni")
+                    {
+                        // SAFETY: avx512f + bw + vnni checked above; nb is a multiple of 16 and a4.len() == 2 * nb.
+                        let got = unsafe { avx512vnni_dot_u4_i16_n(&a4, refs4, nb) };
+                        assert_eq!(got, want4, "avx512vnni_dot_u4_i16_n nb={nb} wide={wide}");
+                    }
+                }
+            }
         }
     }
 }

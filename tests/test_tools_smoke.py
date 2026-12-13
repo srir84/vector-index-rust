@@ -204,3 +204,83 @@ def test_markdown_relative_links_exist():
             if not resolved.exists():
                 broken.append(f"{doc.relative_to(ROOT)} -> {target}")
     assert not broken, "broken relative markdown links:\n" + "\n".join(broken)
+
+
+def test_every_simd_kernel_has_direct_oracle_test():
+    """Fail CI if any #[target_feature] SIMD kernel in crates/vindex/src/ lacks a direct call in unit tests."""
+    import re
+
+    # Find every `#[target_feature(...)]` followed (ignoring sibling attributes) by a function signature.
+    tf_fn_re = re.compile(
+        r"#\[target_feature\([^\)]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+([a-zA-Z0-9_]+)\b"
+    )
+    # Internal single-caller helpers tested through their enclosing kernel.
+    internal_helpers = {"hsum_i32_avx512", "hsum_i32_avx2", "byte_dot_blocks"}
+    missing = []
+    for rs in sorted((ROOT / "crates" / "vindex" / "src").glob("*.rs")):
+        text = rs.read_text(encoding="utf-8")
+        split = text.split("#[cfg(test)]", 1)
+        prod_src = split[0]
+        kernels = [name for name in tf_fn_re.findall(prod_src) if name not in internal_helpers]
+        if not kernels:
+            continue
+        assert len(split) == 2, f"{rs.relative_to(ROOT)} defines #[target_feature] kernels without #[cfg(test)]"
+        # Strip line comments and quoted strings so comments/messages cannot satisfy coverage.
+        test_code = re.sub(r"//.*", "", split[1])
+        test_code = re.sub(r'"(?:\\.|[^"\\])*"', '""', test_code)
+        for name in kernels:
+            if re.search(rf"\b{re.escape(name)}\s*(?:::<|\()", test_code) is None:
+                missing.append(f"{rs.relative_to(ROOT)}: {name}")
+    assert not missing, "SIMD kernels missing direct call in #[cfg(test)] oracle:\n" + "\n".join(missing)
+
+
+def test_markdown_no_paired_single_tilde_strikethrough():
+    """Prevent unintended GFM single-tilde strikethrough (~...~) in active markdown docs."""
+    import re
+
+    docs = [p for p in [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / "ARCHITECTURE.md",
+                        ROOT / "CHANGELOG.md", ROOT / "playground" / "README.md", ROOT / "demo" / "README.md"]
+            if p.exists()]
+    if (ROOT / "docs").exists():
+        docs.extend(p for p in (ROOT / "docs").glob("*.md") if p.is_file())
+    # GFM single-tilde strikethrough requires non-whitespace immediately inside the delimiters.
+    gfm_tilde_re = re.compile(r"(?<!~)~(?!~|\s)[^~]*?(?<!\s)~(?!~)")
+    bad = []
+    for doc in docs:
+        fence_char = None
+        fence_len = 0
+        para_lines: list[tuple[int, str]] = []
+
+        def flush_para():
+            if not para_lines:
+                return
+            joined = " ".join(text for _, text in para_lines)
+            # Strip inline code spans and escaped tildes before checking prose.
+            cleaned = re.sub(r"`[^`]*`", "CODE", joined).replace(r"\~", "")
+            if gfm_tilde_re.search(cleaned):
+                bad.append(f"{doc.relative_to(ROOT)}:{para_lines[0][0]}: {joined.strip()[:120]}")
+            para_lines.clear()
+
+        for lineno, raw in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = raw.lstrip()
+            m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m_fence:
+                flush_para()
+                tok = m_fence.group(1)
+                if fence_char is None:
+                    fence_char, fence_len = tok[0], len(tok)
+                elif tok[0] == fence_char and len(tok) >= fence_len and stripped[len(tok):].strip() == "":
+                    fence_char, fence_len = None, 0
+                continue
+            if fence_char is not None:
+                continue
+            if not stripped or stripped.startswith(("#", "|", ">", "-", "*", "+")):
+                flush_para()
+                if stripped:
+                    para_lines.append((lineno, stripped))
+                    if stripped.startswith(("#", "|")):
+                        flush_para()
+            else:
+                para_lines.append((lineno, stripped))
+        flush_para()
+    assert not bad, "Unintended GFM single-tilde strikethrough (~...~) found:\n" + "\n".join(bad)
