@@ -1403,7 +1403,11 @@ impl Index {
 
     /// Start loading the full numbers of the entries the re-check will read (memory or SSD).
     fn prefetch_rerank(&self, slots: &[u32]) {
-        let picked = &slots[..slots.len().min(256)];
+        let cap = crate::prefetch::rerank_prefetch_cap();
+        if cap == 0 {
+            return;
+        }
+        let picked = &slots[..slots.len().min(cap)];
         if self.store.is_mapped() {
             self.store.prefetch_rows(picked);
         } else {

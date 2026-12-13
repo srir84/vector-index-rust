@@ -113,7 +113,7 @@ pub use index::{
     AdaptReport, BuildSpaceKind, Effort, Error, Index, Memory, Repair, Result, SearchOut, Settings,
     SpotReport, Stats, Switch, Tune,
 };
-pub use metric::Metric;
+pub use metric::{simd_backend, Metric};
 pub use persist::{LoadOptions, Numbers};
 pub use progress::{Progress, ProgressNow};
 pub use suggest::Suggestion;

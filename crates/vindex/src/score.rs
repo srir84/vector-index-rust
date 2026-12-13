@@ -28,7 +28,7 @@ pub trait Score {
     #[inline]
     fn fetch(&self, _i: u32) {}
 
-    /// Whether a scored row spans more than one 128-byte cache line (benefits from rolling prefetch).
+    /// Whether a scored row spans more than one cache line (`prefetch::LINE`; benefits from rolling prefetch).
     #[inline]
     fn wide_row(&self) -> bool {
         false
@@ -90,7 +90,7 @@ impl Score for CodeScore<'_> {
 
     #[inline]
     fn wide_row(&self) -> bool {
-        self.codes.row_bytes() > 128
+        self.codes.row_bytes() > crate::prefetch::wide_row_bytes()
     }
 }
 

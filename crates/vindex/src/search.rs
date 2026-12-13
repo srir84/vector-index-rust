@@ -351,6 +351,8 @@ impl BeamHeaps {
         let mut checks = 0;
         let mut fresh = [0u32; 256];
         let mut ds = [0f32; 256];
+        let ahead = crate::prefetch::lookahead();
+        let wide_row = sc.wide_row();
         while let Some(std::cmp::Reverse(key)) = self.pending.pop() {
             if self.kept.len() == limit && key > *self.kept.peek().unwrap() {
                 break;
@@ -360,22 +362,23 @@ impl BeamHeaps {
             *slot |= OPENED;
             let mut n = 0;
             let mut score = |ids: &[u32]| -> Option<()> {
-                // Rolling lookahead prefetch (8 rows ahead) prevents MSHR overflow on wide rows (>128B:
-                // GloVe/GooAQ/LAION/GIST), while narrow 1-line rows (128B Llama) keep single-call batch dispatch.
-                const AHEAD: usize = 8;
-                if !sc.wide_row() || ids.len() <= AHEAD {
+                // Rolling lookahead prefetch prevents MSHR overflow on wide rows (> prefetch::LINE), while narrow
+                // 1-line rows keep single-call batch dispatch. `VINDEX_PREFETCH_AHEAD=0` disables walk prefetch.
+                if ahead == 0 {
+                    sc.many(ids, &mut ds[..ids.len()]);
+                } else if !wide_row || ids.len() <= ahead {
                     for &v in ids {
                         sc.fetch(v);
                     }
                     sc.many(ids, &mut ds[..ids.len()]);
                 } else {
-                    for &v in &ids[..AHEAD] {
+                    for &v in &ids[..ahead] {
                         sc.fetch(v);
                     }
                     let mut pos = 0;
                     while pos < ids.len() {
                         let end = (pos + 4).min(ids.len());
-                        let pf_start = pos + AHEAD;
+                        let pf_start = pos + ahead;
                         if pf_start < ids.len() {
                             let pf_end = (pf_start + 4).min(ids.len());
                             for &v in &ids[pf_start..pf_end] {
@@ -425,9 +428,11 @@ impl BeamHeaps {
                 }
             }
             score(&fresh[..n])?;
-            if let Some(&std::cmp::Reverse(next_key)) = self.pending.peek() {
-                let next_node = (self.items[payload_index(next_key)].tag & !OPENED) as usize;
-                g.prefetch_links(next_node);
+            if ahead > 0 {
+                if let Some(&std::cmp::Reverse(next_key)) = self.pending.peek() {
+                    let next_node = (self.items[payload_index(next_key)].tag & !OPENED) as usize;
+                    g.prefetch_links(next_node);
+                }
             }
         }
         Some(checks)
