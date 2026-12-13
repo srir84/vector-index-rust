@@ -108,8 +108,49 @@ def test_oracle_multichunk_duplicates_and_small_n_guards(metric):
     assert bench.recall_at_k(x, q[:0], empty_ids, empty_d, metric, k=10) == 1.0
 
 
+def test_bench_helpers_and_catalog():
+    """Verify PQ divisor helper, thread-sweep parser, summary edge cases, and SHA-256 dataset catalog."""
+    bench = _load_bench()
+    for d in (1, 7, 127, 128, 200, 512, 768, 960, 3072):
+        m = bench.pick_pq_m(d)
+        assert 1 <= m <= 128 and d % m == 0, f"invalid pick_pq_m({d})={m}"
+    assert bench.parse_search_threads("1,4,all,1,99", 8) == [1, 4, 8]
+    assert bench.parse_search_threads("", 4) == [1]
+
+    # Unmeasured vs unreachable must remain distinct; 1t must not be mislabeled as all-core.
+    s1 = bench.summarize_sweeps({"1": [{"recall": 0.90, "qps": 100.0}]}, [1], threads_all=8)
+    assert s1["qps95_1t"] is None and bench.fmt_qps(s1["qps95_1t"]) == "never"
+    assert s1["qps95_all"] == "unmeasured" and bench.fmt_qps(s1["qps95_all"]) == "—"
+    s4 = bench.summarize_sweeps({"4": [{"recall": 0.96, "qps": 400.0}]}, [4], threads_all=8)
+    assert s4["qps95_1t"] == "unmeasured" and s4["qps95_all"] == "unmeasured"
+
+    # 1D latency must never silently time a point below target recall.
+    assert bench.pick_point_at_recall([{"recall": 0.92, "qps": 500.0}], 0.95) is None
+    assert bench.pick_point_at_recall([{"recall": 0.96, "qps": 200.0}, {"recall": 0.98, "qps": 100.0}], 0.95)["qps"] == 200.0
+
+    for key in ("gooaq", "laion", "llama", "glove", "simplewiki", "landmark", "yandex"):
+        spec = bench.DATASETS[key]
+        assert len(spec["sha256"]) == 64 and all(c in "0123456789abcdef" for c in spec["sha256"])
+
+
+def test_bench_vindex_handles_uncalibrated_day_zero():
+    """Empty train_queries (Day-0 uncalibrated) must sweep fixed list_size cleanly without raising."""
+    bench = _load_bench()
+    rng = np.random.default_rng(13)
+    x = np.ascontiguousarray(rng.standard_normal((150, 16)), dtype=np.float32)
+    q_test = np.ascontiguousarray(rng.standard_normal((15, 16)), dtype=np.float32)
+    x = bench.normalize_rows(x)
+    q_test = bench.normalize_rows(q_test)
+    _, truth_dists = bench.exact_topk_distances(x, q_test, "cos", k=10)
+    ds = {"name": "tiny", "label": "tiny", "metric": "cos", "ood": False, "x": x, "q_train": np.empty((0, 16), dtype=np.float32), "q_test": q_test, "truth_dists": truth_dists}
+    res = bench.bench_vindex(ds, tune="off", reps=1, threads_all=2, search_threads=[1, 2], with_telemetry=False)
+    assert res["calibrated"] is False
+    assert res["calibrated_target95"] is None
+    assert res["qps95_1t"] is not None and res["latency_1d_us"]["recall"] >= 0.95
+
+
 def test_bench_x86_end_to_end_smoke(tmp_path):
-    """Run tools/bench_x86.py end-to-end on a tiny local synthetic prepared dataset."""
+    """Run tools/bench_x86.py end-to-end in isolated subprocess mode on a tiny synthetic dataset."""
     rng = np.random.default_rng(3)
     pdir = tmp_path / "prepared" / "gist"
     pdir.mkdir(parents=True)
@@ -130,6 +171,8 @@ def test_bench_x86_end_to_end_smoke(tmp_path):
             "gist",
             "--rivals",
             "none",
+            "--data-dir",
+            str(tmp_path / "cache"),
             "--prepared-dir",
             str(tmp_path / "prepared"),
             "--limit",
@@ -140,6 +183,8 @@ def test_bench_x86_end_to_end_smoke(tmp_path):
             "1",
             "--threads",
             "2",
+            "--search-threads",
+            "1,all",
             "--out",
             str(out_json),
         ],
@@ -149,7 +194,16 @@ def test_bench_x86_end_to_end_smoke(tmp_path):
     )
     assert "Benchmark summary" in res.stdout
     report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["environment"]["physical_cores"] >= 1
+    assert report["environment"]["vindex_simd_backend"] != "unknown"
+    assert report["search_threads"] == [1, 2]
     assert len(report["datasets"]) == 1
     vr = report["datasets"][0]["results"][0]
-    assert vr["tool"] == "vindex"
+    assert vr["tool"] == "vindex:off"
+    assert vr["telemetry"] is False
+    assert vr["peak_rss_mb"] > 0
+    assert set(vr["qps95_by_threads"].keys()) == {"1", "2"}
+    assert vr["qps95_1t"] is not None and vr["qps99_1t"] is not None
+    assert vr["latency_1d_us"]["recall"] >= 0.95
+    assert vr["latency_1d_us"]["p50_us"] > 0 and vr["latency_1d_us"]["p99_us"] >= vr["latency_1d_us"]["p50_us"]
     assert vr["calibrated_target95"]["recall"] >= 0.90
