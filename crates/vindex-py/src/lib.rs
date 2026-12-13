@@ -507,7 +507,39 @@ impl PyIndex {
                 (true, 1, data)
             }
         } else {
-            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
+            let np = py.import("numpy")?;
+            let ndarray = np.getattr("ndarray")?;
+            if !q.is_instance(&ndarray)? {
+                return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
+            }
+            let dt = q.getattr("dtype")?.getattr("name")?.extract::<String>()?;
+            if dt != "float32" {
+                return Err(PyTypeError::new_err(format!("q must have dtype float32, got {dt}")));
+            }
+            let ndim: usize = q.getattr("ndim")?.extract()?;
+            match ndim {
+                2 => {
+                    let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+                    self.check_cols(cols, "q")?;
+                    (false, rows, data)
+                }
+                1 => {
+                    let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
+                    if data.len() != self.dim {
+                        return Err(PyValueError::new_err(format!(
+                            "q has {} elements; this index has {}",
+                            data.len(),
+                            self.dim
+                        )));
+                    }
+                    (true, 1, data)
+                }
+                _ => {
+                    return Err(PyTypeError::new_err(format!(
+                        "q must be a 1D or 2D numpy float32 array, got {ndim}D"
+                    )));
+                }
+            }
         };
 
         let pool = if threads > 1 && !is_1d { Some(self.pool(threads)?) } else { None };

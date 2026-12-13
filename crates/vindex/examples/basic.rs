@@ -3,18 +3,6 @@
 
 use vindex::{Effort, Index, Metric, Numbers, Settings};
 
-fn random_rows(n: usize, dim: usize, mut s: u64) -> Vec<f32> {
-    (0..n * dim)
-        .map(|_| {
-            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32 - 0.5
-        })
-        .collect()
-}
-
 fn main() -> Result<(), vindex::Error> {
     let (n, dim) = (20_000, 64);
     let items = random_rows(n, dim, 1);
@@ -52,4 +40,16 @@ fn main() -> Result<(), vindex::Error> {
     println!("resident RAM: {} bytes per item", idx.memory().total / idx.memory().items);
     std::fs::remove_dir_all(&dir).ok();
     Ok(())
+}
+
+fn random_rows(n: usize, dim: usize, mut s: u64) -> Vec<f32> {
+    (0..n * dim)
+        .map(|_| {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        })
+        .collect()
 }

@@ -1,6 +1,7 @@
 # Build portable cp310-abi3 wheels (manylinux x86_64/aarch64 + macOS arm64) and sdist,
-# run real recall smoke tests on Python 3.10 and 3.13, attach to GitHub Releases, and
-# publish `vindex-rs` to PyPI via Trusted Publishing (OIDC) on version tags (e.g. v0.2.0).
+# run real recall smoke tests on Python 3.10 and 3.13, verify `vindex` crate packaging,
+# attach artifacts to GitHub Releases, publish `vindex-rs` to PyPI via Trusted Publishing
+# (OIDC), and publish `vindex` to crates.io on version tags (e.g. v0.2.0).
 name: Release
 
 on:
@@ -107,12 +108,22 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  crate-package:
+    name: Verify crates.io package (vindex)
+    needs: [verify-version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dry-run cargo package
+        run: cargo package --locked -p vindex
+
   publish-github:
     name: Publish GitHub Release
     permissions:
       contents: write
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [wheels, sdist]
+    needs: [wheels, sdist, crate-package]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -135,7 +146,7 @@ jobs:
     permissions:
       id-token: write
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [wheels, sdist]
+    needs: [wheels, sdist, crate-package]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -145,3 +156,21 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+
+  publish-crates:
+    name: Publish vindex to crates.io
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist, crate-package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish crate to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "ERROR: CARGO_REGISTRY_TOKEN secret is not configured in GitHub repository secrets." >&2
+            exit 1
+          fi
+          cargo publish --locked -p vindex

@@ -49,7 +49,7 @@ vector-index-rust/
 ### Core modules (`pub(crate)`, re-exported at crate root via `pub use`)
 | Module | Responsibility |
 |---|---|
-| `index` | Public `Index`, `Settings`, `Effort`, `Tune`, `Switch`, `Repair`, `AdaptReport`, `Memory`, `Stats`, `SearchOut` |
+| `index` | Public `Index`, `Settings`, `Effort`, `Tune`, `Switch`, `Repair`, `AdaptReport`, `Memory`, `Stats`, `SearchOut`, Day-0 codec fidelity self-check (`check_codec_fidelity`) |
 | `metric` | Exact `float32` `Cos`/`Ip`/`L2` distances (`dot_n`, `l2sq_n`) with ARM NEON and runtime-dispatched x86_64 AVX-512F + AVX2+FMA kernels, bit-for-bit identical to `portable::dot`/`portable::l2sq` |
 | `codes` | SQ8 / SQ4 scalar quantization, zero-alloc query preparation (`i16`/`i8`/`f32`), and SIMD kernels (ARM NEON + runtime `dotprod`/`i8mm` `SDOT`/`UDOT`/`USDOT`, x86_64 AVX-512F/BW/VNNI + AVX2+FMA) |
 | `persist` | Atomic snapshot save/load (`snap-<tag>/` + `CURRENT` rename + exclusive `LOCK`, legacy flat v1/v2 read support, `LoadOptions { max_memory_bytes }`, `Numbers::Ram` or `Numbers::Ssd`) |
@@ -64,13 +64,13 @@ vector-index-rust/
 |---|---|
 | `store` | Full `float32` vectors (`Store::Ram` or read-only `Store::Mapped` via `memmap2`) |
 | `graph` | Flat fixed-width adjacency array (`slots` per slot), alive bitmap, and optional `Option<ExtraLinks>` for popular nodes |
-| `search` | Dual-heap beam search (`heap_walk_with<S, CHECK_ALIVE>`), 1-byte generation-tagged `Visited`, rolling prefetch, and exact partial top-k rerank (`finish_rerank`) |
+| `search` | Dual-heap beam search (`heap_walk_with<S, CHECK_ALIVE>`) with FIFO tie-breaking on flat scores, 1-byte generation-tagged `Visited`, rolling prefetch, and exact partial top-k rerank (`finish_rerank`) |
 | `score` | 4-wide pipelined candidate evaluation (`CodeScore`, `FullScore`) with software prefetching |
 | `prefetch` | Cache-line prefetch hints (`prfm` on aarch64, `_mm_prefetch` on x86_64) |
 | `pod` | Sealed zero-copy byte-slice helpers for persistence |
 | `prune` | Vamana alpha-pruning (`prune`, `occludes`), with metric-aware signed occlusion checks (including negative `Metric::Ip` distances) |
-| `build` | Entry-point selection, growing parallel batches, out-edge linking, and back-edge pruning |
-| `qlinks` | OOD ratio check, RoarGraph-style query-guided edges, and popular-node extra links |
+| `build` | Entry-point selection, exact-duplicate ring chaining, growing parallel batches, out-edge linking, back-edge pruning, and post-build BFS connectivity repair (0 unreachable nodes) |
+| `qlinks` | OOD ratio check (scale-free `l2_gap` for `Metric::L2` + distance ratio for `Cos`/`Ip`), RoarGraph-style query-guided edges, and popular-node extra links |
 | `effort` | Two-stage learned effort table (`L1 = 10` probe -> 8 difficulty bins -> per-target `L2` lookup, ULP-based `within_tie`) |
 | `changes` | Incremental `add`, `delete` (occlusion-aware neighbor repair via `delete_inner`), `update` (retires old slot to `pending_free` and allocates a new slot to prevent phantom inbound edges), slot recycling |
 | `layout` | Post-build BFS node reordering (`permute_rows` in-place cycle permutation) for memory locality |
@@ -85,10 +85,10 @@ vector-index-rust/
 ## End-to-end trace: search (`Index::search` / `Index::search_here`)
 1. `Index::search` / `Index::search_here` -> `Index::search_batch` (`crates/vindex/src/index.rs`) validates query dimensions/finiteness, allocates the `SearchOut` batch arrays, and dispatches sequentially (`search_here`) or across the active Rayon pool (`search`).
 2. Each thread reuses a thread-local `Scratch` (`search.rs`: 1-byte `Visited` generation array, dual-heap frontier buffers, `Prepared` quantized query) so the inner graph walk allocates no working buffers in steady state.
-3. `codes.prepare(q, &mut s.prep)` (`codes.rs`) computes scaled query weights (`i16` by default) and `f64` offsets/norms.
+3. When quantized codes are active, `codes.prepare(q, &mut s.prep)` (`codes.rs`) computes scaled query weights (`i16` by default) and `f64` offsets/norms; if codes were disabled manually or by `check_codec_fidelity` (ill-conditioned vectors), the walk runs directly with `score::FullScore` on full `float32` vectors.
 4. For `Effort::Target(t)`: stage 1 walks to `L1 = 10` (`heap_walk_with`) to measure the 10th-candidate distance `z`, maps `z` to one of 8 difficulty bins via the `Calibrated` snapshot under `RwLock`, and continues the walk to `L2.max(k)`. For `Effort::List(l)`: skips the effort lock and walks directly to `l.max(k)` (clamped by graph capacity).
-5. Inside the walk, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`, with rolling lookahead gated on `Score::wide_row()`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (ARM NEON/SDOT/i8mm or x86_64 AVX-512F/BW/VNNI / AVX2+FMA).
-6. `search::finish_rerank` re-scores the top `rerank.max(k)` candidates with exact `float32` vectors (`store.row` + `metric.distance_n`) and writes the final `k` external IDs and exact distances.
+5. Inside the walk, unvisited neighbors are prefetched (`prefetch::prefetch_bytes`, with rolling lookahead gated on `Score::wide_row()`) and scored 4-wide via `score::CodeScore` -> `codes::distance_n` (ARM NEON/SDOT/i8mm or x86_64 AVX-512F/BW/VNNI / AVX2+FMA) or `score::FullScore` -> `metric::distance_n`.
+6. When codes are active, `search::finish_rerank` re-scores the top `rerank.max(k)` candidates with exact `float32` vectors (`store.row` + `metric.distance_n`) and writes the final `k` external IDs and exact distances (skipped when already walking with `FullScore`).
 7. If `track_usage` or `audit_budget > 0` is enabled, per-batch counters and lagged-rate Bernoulli spot-check samples merge once under the `monitor` mutex.
 
 ## How data sits in memory
@@ -112,18 +112,7 @@ A saved index is a directory using atomic snapshots (little-endian binary + JSON
 - Inside `snap-<tag>/`: `meta.bin`, `links.u32`, `degree.u32`, `alive.u8`, `ids.u64`, `free.u32`, optional `extra_n.u8` + `extra.u32`, optional `codes.u8`, streamed `numbers.f32`, optional `train_q.f32`, `usage.json`, `checked_q.f32`, and optional `tuning.json`.
 
 ## Python package surface
-```python
-import vindex
-
-idx = vindex.Index(dim, metric="cos", **settings)
-idx.build(X, ids=None, train_queries=None)
-idx.adapt_queries(Q)                                    # online OOD links + learned effort
-ids, dists, checks = idx.search(q, k=10)                # 1D or 2D; uses target=0.95 once calibrated
-ids, dists, checks = idx.search(Q, k=10, list_size=100) # explicit fixed effort
-idx.add(id, x); idx.delete(id); idx.update(id, x)
-idx.diagnostics(); idx.audit(); idx.usage(); idx.memory()
-idx.save("folder"); ssd = vindex.Index.load("folder", vectors="ssd")
-```
+See [docs/GUIDE.md](docs/GUIDE.md) for the complete Python API walkthrough and [`crates/vindex-py/python/vindex/__init__.pyi`](crates/vindex-py/python/vindex/__init__.pyi) for the CI-enforced type signature surface.
 
 ## Verification layers
 - **Rust unit tests** (`cargo test --release -p vindex`): bit-for-bit SIMD parity (`metric`, `codes`), graph/pruning invariants, persistence, mutations, tuning, and (under `--all-features`) research buckets.

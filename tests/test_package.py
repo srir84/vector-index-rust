@@ -293,3 +293,38 @@ def test_pyi_stub_matches_runtime_defaults_and_surface():
         f"only_stub={stub_members - runtime_members}, "
         f"only_runtime={runtime_members - stub_members}"
     )
+
+
+def test_search_reports_actual_dtype_and_ndim():
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((100, 8), dtype=np.float32)
+    idx = vindex.Index(8, metric="cos")
+    idx.build(x)
+
+    with pytest.raises(TypeError, match="float64"):
+        idx.search(np.zeros((2, 8), dtype=np.float64), k=5)
+    with pytest.raises(TypeError, match="float64"):
+        idx.search(np.zeros(8, dtype=np.float64), k=5)
+    with pytest.raises(TypeError, match="3D"):
+        idx.search(np.zeros((1, 2, 8), dtype=np.float32), k=5)
+    with pytest.raises(TypeError, match="1D or 2D numpy float32"):
+        idx.search([0.0] * 8, k=5)
+
+
+def test_readme_python_quickstart_runs(tmp_path, monkeypatch):
+    """Execute the README.md Python quickstart code fence verbatim so it cannot drift."""
+    import re
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    m = re.search(r"```python\n(.*?)```", readme, flags=re.DOTALL)
+    assert m is not None, "README.md is missing its ```python quickstart block"
+
+    monkeypatch.chdir(tmp_path)
+    ns = {}
+    exec(compile(m.group(1), "README.md", "exec"), ns, ns)
+    assert (tmp_path / "my_index").is_dir()
+    assert ns["ids"].shape == (50, 10)
+    assert ns["dists"].shape == (50, 10)
+    assert ns["checks"].shape == (50,)
+    assert len(ns["ssd"]) == 5_001
