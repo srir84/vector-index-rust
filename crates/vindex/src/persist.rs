@@ -473,12 +473,17 @@ impl OpenFile {
 }
 
 /// usage.json: the usage counters, the spot checks' counts, and the spot-checked questions (their numbers are in
-/// checked_q.f32, in the same order).
+/// checked_q.f32, in the same order). Optional L2 telemetry fields (`l2_gap`, `item_gap_l2`) are omitted when empty
+/// so older v2 readers silently ignore them on rollback.
 #[derive(serde::Serialize)]
 struct MonitorOut<'a> {
     usage: &'a Usage,
     spot_checks: &'a SpotChecks,
     checked: Vec<CheckedRec>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    l2_gap: &'a std::collections::BTreeMap<i16, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_gap_l2: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -487,6 +492,10 @@ struct MonitorIn {
     spot_checks: SpotChecks,
     #[serde(default)]
     checked: Vec<CheckedRec>,
+    #[serde(default)]
+    l2_gap: std::collections::BTreeMap<i16, u64>,
+    #[serde(default)]
+    item_gap_l2: Option<f64>,
 }
 
 /// A spot-checked question without its numbers. Exactly one of `target` and `list` is set.
@@ -609,6 +618,17 @@ fn validate_monitor(m: &MonitorIn) -> Result<()> {
     if m.usage.fixed > m.usage.questions {
         return Err(Error("usage.json: fixed question count exceeds total questions".into()));
     }
+    // Every positive finite f32 squared L2 distance fits in L2_GAP_MIN_BIN..=L2_GAP_MAX_BIN (plus i16::MIN for 0.0).
+    for &k in m.l2_gap.keys() {
+        if k != i16::MIN && !(crate::usage::L2_GAP_MIN_BIN..=crate::usage::L2_GAP_MAX_BIN).contains(&k) {
+            return Err(Error(format!("usage.json: l2_gap bucket {k} out of valid finite range")));
+        }
+    }
+    if let Some(g) = m.item_gap_l2 {
+        if !g.is_finite() || g < 0.0 {
+            return Err(Error(format!("usage.json: invalid item_gap_l2 {g:?}")));
+        }
+    }
     if m.spot_checks.sums.len() > 10_000 {
         return Err(Error(format!("usage.json: {} effort labels exceeds limit of 10000", m.spot_checks.sums.len())));
     }
@@ -695,7 +715,7 @@ impl Index {
         }
         // Snapshot monitor + calibrated effort together under lock, then serialize JSON outside the lock
         // so searches are never stalled by pretty-printing `usage.json`.
-        let (calib_snap, usage_snap, spot_snap, checked_recs, checked_q) = {
+        let (calib_snap, usage_snap, l2_gap_snap, spot_snap, checked_recs, checked_q) = {
             let m = self.monitor();
             let calib_snap = self.calibrated();
             let kept: Vec<&crate::audit::Checked> = m
@@ -741,12 +761,15 @@ impl Index {
                 pending: Vec::new(),
                 window: Default::default(),
             };
-            (calib_snap, m.usage.clone(), spot_snap, checked_recs, checked_q)
+            (calib_snap, m.usage.clone(), m.l2_gap.clone(), spot_snap, checked_recs, checked_q)
         };
+        let item_gap_l2 = (self.metric == Metric::L2).then(|| self.cached_item_gap_f64()).flatten();
         let usage_json = serde_json::to_vec_pretty(&MonitorOut {
             usage: &usage_snap,
             spot_checks: &spot_snap,
             checked: checked_recs,
+            l2_gap: &l2_gap_snap,
+            item_gap_l2,
         })
         .map_err(|e| Error(format!("usage.json: {e}")))?;
 
@@ -780,8 +803,10 @@ impl Index {
         if self.s.repair != Repair::Occlude {
             extras.push(("repair", repair_str(self.s.repair).to_string()));
         }
-        if let Some(g) = self.cached_item_gap() {
-            extras.push(("item_gap", format!("{g:?}")));
+        if self.metric != Metric::L2 {
+            if let Some(g) = self.cached_item_gap_f64() {
+                extras.push(("item_gap", format!("{:?}", g as f32)));
+            }
         }
         if self.generation != self.changes {
             extras.push(("generation", self.generation.to_string()));
@@ -978,12 +1003,12 @@ impl Index {
         };
 
         // Closed-form peak RAM budget check BEFORE allocating any large buffer.
+        let mut mem_est = 0usize;
         if let Some(budget) = opts.max_memory_bytes {
-            let mut est = 0usize;
             let mut add = |b: usize| -> Result<()> {
-                est = est.checked_add(b).ok_or_else(|| Error("load memory estimate overflows".into()))?;
-                if est > budget {
-                    return Err(Error(format!("load requires ~{est} bytes, exceeding max_memory_bytes ({budget})")));
+                mem_est = mem_est.checked_add(b).ok_or_else(|| Error("load memory estimate overflows".into()))?;
+                if mem_est > budget {
+                    return Err(Error(format!("load requires ~{mem_est} bytes, exceeding max_memory_bytes ({budget})")));
                 }
                 Ok(())
             };
@@ -1026,9 +1051,10 @@ impl Index {
                 return Err(Error("extra.u32: total extra links overflow u32".into()));
             }
             if let Some(budget) = opts.max_memory_bytes {
-                let extra_bytes = total.saturating_mul(4);
-                if extra_bytes > budget {
-                    return Err(Error(format!("extra.u32 ({extra_bytes} bytes) exceeds max_memory_bytes ({budget})")));
+                let extra_bytes = total.checked_mul(4).ok_or_else(|| Error("extra.u32 bytes overflow".into()))?;
+                mem_est = mem_est.checked_add(extra_bytes).ok_or_else(|| Error("load memory estimate overflows".into()))?;
+                if mem_est > budget {
+                    return Err(Error(format!("load requires ~{mem_est} bytes (with extra.u32), exceeding max_memory_bytes ({budget})")));
                 }
             }
             let flat: Vec<u32> = OpenFile::open(dir, "extra.u32", total, 4)?.read_vec(total)?;
@@ -1142,9 +1168,13 @@ impl Index {
         } else {
             generation
         };
-        let item_gap_cached = if let Some((_, v)) = extras.iter().find(|(k, _)| k == "item_gap") {
-            let g: f32 = v.parse().map_err(|_| Error(format!("meta.bin: item_gap {v:?} is not a number")))?;
-            (g > 0.0 && g.is_finite()).then_some((g, generation))
+        let item_gap_meta = if metric != Metric::L2 {
+            if let Some((_, v)) = extras.iter().find(|(k, _)| k == "item_gap") {
+                let g: f32 = v.parse().map_err(|_| Error(format!("meta.bin: item_gap {v:?} is not a number")))?;
+                (g > 0.0 && g.is_finite()).then_some((g as f64, generation))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1159,27 +1189,36 @@ impl Index {
                 }
             }
         };
-        let (monitor, table_epoch) = {
+        let (monitor, table_epoch, item_gap_l2) = {
             let up = dir.join("usage.json");
             match fs::symlink_metadata(&up) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Monitor::default(), 0u64),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Monitor::default(), 0u64, None),
                 Err(e) => return Err(Error(format!("usage.json: {e}"))),
                 Ok(_) => {
                     let text = read_bounded(&up, "usage.json")?;
                     let mut m: MonitorIn = serde_json::from_slice(&text).map_err(|e| Error(format!("usage.json: {e}")))?;
                     validate_monitor(&m)?;
                     let q_count = m.checked.len().checked_mul(d).ok_or_else(|| Error("usage.json: checked_q size overflows".into()))?;
-                    let q: Vec<f32> = OpenFile::open(dir, "checked_q.f32", q_count, 4)?.read_vec(q_count)?;
-                    crate::index::check_finite(&q, "checked_q.f32")?;
+                    let q_bytes = q_count.checked_mul(4).ok_or_else(|| Error("usage.json: checked_q bytes overflow".into()))?;
+                    if let Some(budget) = opts.max_memory_bytes {
+                        let total = mem_est.checked_add(q_bytes).ok_or_else(|| Error("load memory estimate overflows".into()))?;
+                        if total > budget {
+                            return Err(Error(format!("load requires ~{total} bytes (with checked_q.f32), exceeding max_memory_bytes ({budget})")));
+                        }
+                    }
+                    let mut f_checked = OpenFile::open(dir, "checked_q.f32", q_count, 4)?;
                     let default_epoch = m.spot_checks.table_epoch;
-                    for (rec, row) in m.checked.iter().zip(q.chunks_exact(d)) {
+                    for rec in &m.checked {
                         let effort = match (rec.target, rec.list) {
                             (Some(t), None) => Effort::Target(t),
                             (None, Some(l)) => Effort::List(l),
                             _ => return Err(Error("usage.json: a checked question needs a target or a list size".into())),
                         };
+                        let mut row = try_vec_zeroed(d, 0.0f32, "checked_q.f32")?;
+                        f_checked.file.read_exact(as_bytes_mut(&mut row)).map_err(io)?;
+                        crate::index::check_finite(&row, "checked_q.f32")?;
                         m.spot_checks.window.push_back(crate::audit::Checked {
-                            q: row.to_vec(),
+                            q: row,
                             effort,
                             k: rec.k,
                             correct: rec.correct,
@@ -1190,10 +1229,17 @@ impl Index {
                         });
                     }
                     let ep = m.spot_checks.table_epoch;
-                    (Monitor { usage: m.usage, spot: m.spot_checks }, ep)
+                    let l2_gap = if metric == Metric::L2 { m.l2_gap } else { Default::default() };
+                    let gap_l2 = if metric == Metric::L2 {
+                        m.item_gap_l2.filter(|&g| g > 0.0 && g.is_finite()).map(|g| (g, generation))
+                    } else {
+                        None
+                    };
+                    (Monitor { usage: m.usage, spot: m.spot_checks, l2_gap }, ep, gap_l2)
                 }
             }
         };
+        let item_gap_cached = if metric == Metric::L2 { item_gap_l2 } else { item_gap_meta };
         // For legacy flat folders (without immutable snap-<tag>/ directories), verify meta.bin didn't change mid-load.
         if !is_snapshot {
             let meta_after = read_bounded(&dir.join("meta.bin"), "meta.bin")?;
@@ -1229,6 +1275,7 @@ impl Index {
             monitor: Mutex::new(monitor),
             item_gap: Mutex::new(item_gap_cached),
             tuning,
+            build_health: None,
             #[cfg(feature = "research")]
             buckets: None,
             progress: Arc::default(),
@@ -1390,7 +1437,7 @@ mod tests {
         let b = Index::load(&dir, Numbers::Ram).unwrap();
         assert_eq!(a.usage(), b.usage());
         assert_eq!((b.usage().calls, b.usage().questions, b.usage().fixed), (2, 45, 5));
-        assert_eq!(b.cached_item_gap(), Some(gap));
+        assert_eq!(b.cached_item_gap_f64().map(|g| g as f32), Some(gap));
         assert!(b.s.track_usage);
         assert_eq!(b.s.audit_budget, 1e12);
         // the spot checks, margins included (they use the checked questions' spread)
@@ -1425,7 +1472,7 @@ mod tests {
         fs::write(v1_dir.join("meta.bin"), &meta).unwrap();
         let c = Index::load(&v1_dir, Numbers::Ram).unwrap();
         assert_eq!(c.usage(), crate::usage::Usage::default());
-        assert!(c.cached_item_gap().is_none());
+        assert!(c.cached_item_gap_f64().is_none());
         assert_eq!(c.search(&tq[..d * 3], 10, Effort::List(30)).unwrap().ids, a.search(&tq[..d * 3], 10, Effort::List(30)).unwrap().ids);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&v1_dir);

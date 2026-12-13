@@ -4,6 +4,8 @@
 //! question is a clock read and a few additions. Times and distances go into histograms whose buckets are
 //! 2^(1/4) apart, so a median or a 99th percentile read off them is within about 9%.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::effort::N_BINS;
@@ -80,10 +82,58 @@ fn bucket(v: f64, first: f64, n: usize) -> usize {
     ((exp as usize) * 4 + sub + 1).min(n - 1)
 }
 
+/// Inclusive quarter-octave bucket bounds for finite `f32` squared-L2 distances (covers down to
+/// `(f32::from_bits(1))^2 = 2^-298` at bin `-1192` and up to `dim * (2 * f32::MAX)^2` with margin).
+pub(crate) const L2_GAP_MIN_BIN: i16 = -1200;
+pub(crate) const L2_GAP_MAX_BIN: i16 = 1200;
+
+/// Quarter-octave integer bucket for arbitrary positive finite `f64` distances (used for scale-free `Metric::L2`
+/// query-gap telemetry without saturating the fixed-range angular histogram). `0.0` maps to `i16::MIN`.
+#[inline]
+pub(crate) fn l2_gap_bucket(v: f64) -> Option<i16> {
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    if v == 0.0 {
+        return Some(i16::MIN);
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    let frac = bits & ((1u64 << 52) - 1);
+    const Q1: u64 = 0x0003_06FE_0A31_B716;
+    const Q2: u64 = 0x0006_A09E_667F_3BCD;
+    const Q3: u64 = 0x000A_E89F_995A_D3AE;
+    let sub = (frac >= Q1) as i32 + (frac >= Q2) as i32 + (frac >= Q3) as i32;
+    let bin = exp * 4 + sub;
+    Some(bin.clamp(L2_GAP_MIN_BIN as i32, L2_GAP_MAX_BIN as i32) as i16)
+}
+
+/// Median of a sparse quarter-octave `l2_gap` histogram (log-uniform interpolation within the median bucket).
+pub(crate) fn l2_gap_median(h: &BTreeMap<i16, u64>) -> Option<f64> {
+    let total: u128 = h.values().map(|&c| c as u128).sum();
+    if total == 0 {
+        return None;
+    }
+    let want = 0.5 * total as f64;
+    let mut acc = 0.0;
+    for (&bin, &c) in h {
+        let next = acc + c as f64;
+        if c > 0 && next >= want {
+            if bin == i16::MIN {
+                return Some(0.0);
+            }
+            let frac = ((want - acc) / c as f64).clamp(0.0, 1.0);
+            return Some(2f64.powf((bin as f64 + frac) / STEPS));
+        }
+        acc = next;
+    }
+    None
+}
+
 /// The value below which a share `q` of the counts lies, reading the histogram as even on a log scale inside
 /// each bucket.
 fn quantile(h: &[u64], first: f64, q: f64) -> Option<f64> {
-    let total: u64 = h.iter().sum();
+    let total: u128 = h.iter().map(|&c| c as u128).sum();
     if total == 0 {
         return None;
     }

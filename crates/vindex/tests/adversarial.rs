@@ -603,3 +603,494 @@ fn implicit_state_all_deleted_search_and_effort_epoch_isolation() {
     assert_eq!(idx.usage().calls, calls_before + 1, "all-deleted search should still record usage calls");
     assert_eq!(idx.spot_report().pending, 0, "searching an all-deleted index must not enqueue bogus audit samples");
 }
+
+#[test]
+fn day0_messy_mixed_scale_and_duplicates_preserve_recall_and_zero_unreachable() {
+    let (n, d) = (2_000, 32);
+    let mut x = random_data(n, d, 7701);
+    // Inject extreme mixed-scale outlier column (1e6x scale on col 0, 1 outlier at 5e6) + 60% exact duplicates (with -0.0).
+    for i in 0..n {
+        if i % 5 < 3 && i >= 5 {
+            let src = (i % 5) * d;
+            for j in 0..d {
+                x[i * d + j] = x[src + j];
+            }
+            if i % 2 == 0 {
+                x[i * d + 1] = -0.0;
+            }
+        } else {
+            x[i * d] = if i == 8 { 5_000_000.0 } else { x[i * d] * 100.0 };
+        }
+    }
+    let mut q = random_data(80, d, 7702);
+    for i in 0..80 {
+        q[i * d] *= 100.0;
+    }
+
+    // Default Day-0 build (tune=Auto, train_queries=None) must self-detect SQ8 collapse and keep zero unreachable.
+    let s = Settings { r: 24, l_build: 64, ..Settings::default() };
+    let mut idx = Index::new(d, Metric::L2, s).unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+    assert_eq!(idx.stats().unreachable, 0, "duplicate rings + BFS repair must eliminate unreachable items");
+    assert!(
+        idx.diagnostics().iter().any(|n| n.what.contains("quantization self-check")),
+        "expected codec fallback diagnostic note, got {:?}",
+        idx.diagnostics()
+    );
+
+    let out = idx.search(&q, 10, Effort::List(100)).unwrap();
+    let mut hits = 0usize;
+    for (qi, got) in out.ids.chunks(10).enumerate() {
+        let qv = &q[qi * d..(qi + 1) * d];
+        let mut all_d: Vec<f64> = x
+            .chunks(d)
+            .map(|r| qv.iter().zip(r).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum())
+            .collect();
+        let (_, tk, _) = all_d.select_nth_unstable_by(9, |a, b| a.total_cmp(b));
+        let tk = *tk;
+        for &id in got {
+            assert!(id >= 0);
+            let r = &x[id as usize * d..(id as usize + 1) * d];
+            let ed: f64 = qv.iter().zip(r).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum();
+            if ed <= tk + 1e-6 * tk.abs().max(1.0) {
+                hits += 1;
+            }
+        }
+    }
+    let tie_recall = hits as f64 / (80.0 * 10.0);
+    assert!(tie_recall >= 0.90, "Day-0 messy mixed-scale tie-recall collapsed to {tie_recall:.3}");
+
+    // Explicit tune=Off must respect caller's pinned code_bits=8.
+    let s_off = Settings { r: 16, l_build: 40, tune: Tune::Off, code_bits: 8, ..Settings::default() };
+    let mut pinned = Index::new(d, Metric::L2, s_off).unwrap();
+    pinned.build_auto_ids(&x[..400 * d], None).unwrap();
+    assert_eq!(pinned.settings().code_bits, 8);
+}
+
+#[test]
+fn zero_query_and_zero_items_stay_bounded_and_nonzero_start_on_cos_and_ip() {
+    let (n, d) = (1_000, 16);
+    // Balanced vectors around origin + exact zero at row 0 and row 1.
+    let mut x = random_data(n, d, 8801);
+    for j in 0..d {
+        x[j] = 0.0;
+        x[d + j] = 0.0;
+    }
+    // Make all nonzero vectors have negative first coordinate for a clean IP zero-wins test.
+    for i in 2..n {
+        x[i * d] = -x[i * d].abs() - 1.0;
+        for j in 1..d {
+            x[i * d + j] *= 0.01;
+        }
+    }
+
+    for metric in [Metric::Cos, Metric::Ip] {
+        let s = Settings { r: 16, l_build: 40, tune: Tune::Off, learned_effort: false, renumber: false, ..Settings::default() };
+        let mut idx = Index::new(d, metric, s).unwrap();
+        idx.build_auto_ids(&x, None).unwrap();
+        let st = idx.stats();
+        assert_eq!(st.unreachable, 0);
+        assert!(st.start >= 2, "{metric:?}: exact-zero slot {} must not hijack start", st.start);
+
+        // Zero query must terminate cleanly within O(L * D) checks (never O(N) full-graph scan).
+        let zero_q = vec![0.0f32; d];
+        let out_z = idx.search(&zero_q, 10, Effort::List(32)).unwrap();
+        let max_checks = 1 + 35u64 * (16 * 2) + 64;
+        assert!(
+            out_z.checks[0] <= max_checks,
+            "{metric:?}: zero query did {} checks > bound {max_checks}",
+            out_z.checks[0]
+        );
+
+        // On Metric::Ip, when every nonzero vector has negative dot product with q, exact-zero must win rank #1!
+        if metric == Metric::Ip {
+            let mut pos_q = vec![0.0f32; d];
+            pos_q[0] = 10.0;
+            let out_ip = idx.search(&pos_q, 5, Effort::List(40)).unwrap();
+            assert!(
+                out_ip.ids[0] == 0 || out_ip.ids[0] == 1,
+                "expected exact-zero item to beat all negative IP vectors, got ids={:?} dists={:?}",
+                out_ip.ids,
+                out_ip.dists
+            );
+            assert_eq!(out_ip.dists[0], 0.0);
+        }
+    }
+
+    // All-zero index must still build and search cleanly without panicking.
+    let all_zero = vec![0.0f32; 64 * d];
+    let mut z_idx = Index::new(d, Metric::Cos, Settings { r: 8, l_build: 16, tune: Tune::Off, ..Settings::default() }).unwrap();
+    z_idx.build_auto_ids(&all_zero, None).unwrap();
+    let out = z_idx.search(&vec![1.0f32; d], 5, Effort::List(20)).unwrap();
+    assert_eq!(out.ids.len(), 5);
+}
+
+#[test]
+fn l2_in_distribution_with_sentinels_does_not_false_trigger_ood() {
+    let (n, d) = (2_000, 24);
+    let make_messy = |rows: usize, seed: u64| -> Vec<f32> {
+        let mut v = random_data(rows, d, seed);
+        for i in 0..rows {
+            // Mix realistic scales + -999.0 missingness sentinels in 25% of rows (higgs-like).
+            for j in 0..d {
+                v[i * d + j] *= if j < 4 { 200.0 } else { 2.0 };
+            }
+            if i % 4 == 0 {
+                for j in 4..12 {
+                    v[i * d + j] = -999.0;
+                }
+            }
+        }
+        v
+    };
+    let x = make_messy(n, 9101);
+    let tq = make_messy(600, 9102);
+    let s = Settings { r: 16, l_build: 48, tune: Tune::Off, effort_questions: 300, ..Settings::default() };
+    let mut idx = Index::new(d, Metric::L2, s).unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+    let rep = idx.adapt_queries(&tq).unwrap();
+    let ratio = rep.ood_ratio.expect("ood_ratio must be measured");
+    assert!(ratio < 1.3, "in-distribution L2 with -999 sentinels falsely gave ood_ratio={ratio:.3}");
+    assert!(!rep.question_links, "in-distribution L2 must not enable question_links");
+
+    // Verify L2 Euclidean item_gap persists under item_gap_l2 and survives reload.
+    let dir = tmp_dir("l2-gap-persist");
+    idx.save(&dir).unwrap();
+    let back = Index::load(&dir, Numbers::Ram).unwrap();
+    assert!(back.item_gap().is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn l2_extreme_overflow_fallback_handles_large_finite_vectors() {
+    let d = 8;
+    let mut x = vec![0.0f32; 32 * d];
+    for i in 0..32 {
+        for j in 0..d {
+            x[i * d + j] = 1e19 + (i as f32) * 1e18;
+        }
+    }
+    let mut idx = Index::new(d, Metric::L2, Settings { r: 8, l_build: 16, code_bits: 0, tune: Tune::Off, ..Settings::default() }).unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+    let out = idx.search(&x[5 * d..6 * d], 3, Effort::List(16)).unwrap();
+    assert_eq!(out.ids[0], 5);
+    assert_eq!(out.dists[0], 0.0);
+}
+
+#[test]
+fn l2_usage_gap_tracks_large_and_tiny_scales_and_persists_cleanly() {
+    // 1. Large-scale L2 (> 11.86): verify scale-free l2_gap does not saturate and emits live OOD alert.
+    let x = vec![0.0f32, 0.0, 100.0, 0.0, 200.0, 0.0, 300.0, 0.0];
+    let mut idx = Index::new(
+        2,
+        Metric::L2,
+        Settings { r: 3, l_build: 8, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() },
+    )
+    .unwrap();
+    idx.build_auto_ids(&x, None).unwrap();
+    // Squared L2 item_gap on [0, 100, 200, 300] is 100^2 = 10_000.
+    assert!((idx.item_gap().unwrap() - 10_000.0).abs() < 1e-1);
+    // Query at x=1200 is 900 away from nearest item (300) -> squared ratio = (900/100)^2 = 81x.
+    let q_ood = vec![1200.0f32, 0.0];
+    idx.search(&q_ood, 2, Effort::List(8)).unwrap();
+    let rep = idx.usage_report();
+    let ratio = rep.unlike_items.expect("L2 unlike_items must be measured");
+    assert!(ratio > 60.0 && ratio < 110.0, "expected ~81x squared-L2 OOD ratio, got {ratio:.3}");
+    assert!(
+        idx.diagnostics().iter().any(|n| n.what.contains("out-of-distribution")),
+        "expected live OOD diagnostic on L2, got {:?}",
+        idx.diagnostics()
+    );
+
+    // Save/reload roundtrip preserves l2_gap + item_gap_l2 in usage.json without adding unknown meta.bin keys.
+    let dir = tmp_dir("l2-usage-gap-persist");
+    idx.save(&dir).unwrap();
+    let current = fs::read_to_string(dir.join("CURRENT")).unwrap();
+    let snap = dir.join(current.trim());
+    let meta_bytes = fs::read(snap.join("meta.bin")).unwrap();
+    assert!(
+        !meta_bytes.windows(b"item_gap_l2".len()).any(|w| w == b"item_gap_l2"),
+        "meta.bin must not emit unknown v2 extras key item_gap_l2 (breaks rollback)"
+    );
+    for mode in [Numbers::Ram, Numbers::Ssd] {
+        let back = Index::load(&dir, mode).unwrap();
+        let back_ratio = back.usage_report().unlike_items.expect("reloaded L2 unlike_items");
+        assert!((back_ratio - ratio).abs() < 1e-6, "{mode:?}: reloaded ratio {back_ratio} != {ratio}");
+        assert!(
+            back.diagnostics().iter().any(|n| n.what.contains("out-of-distribution")),
+            "{mode:?}: expected cached L2 OOD diagnostic immediately after reload"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Tiny-scale L2 (1e-9): in-distribution queries must stay near ~1.0 (not floored at 1e-6).
+    let tiny_x: Vec<f32> = x.iter().map(|&v| v * 1e-11).collect();
+    let mut tiny = Index::new(
+        2,
+        Metric::L2,
+        Settings { r: 3, l_build: 8, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() },
+    )
+    .unwrap();
+    tiny.build_auto_ids(&tiny_x, None).unwrap();
+    let tiny_q = vec![150.0e-11f32, 0.0]; // 50e-11 away from nearest item -> 0.5x item_gap
+    tiny.search(&tiny_q, 2, Effort::List(8)).unwrap();
+    let tiny_ratio = tiny.usage_report().unlike_items.unwrap();
+    assert!(tiny_ratio < 1.5, "tiny-scale in-distribution L2 must not false-trigger OOD, got {tiny_ratio:.3}");
+}
+
+#[test]
+fn tight_degree_reachability_single_delete_ring_and_adapt_queries_stay_connected() {
+    // 1. Tight degree (r=2, degree_slack=1.0, l_build=4) must stay 100% reachable (no bogus seen mark).
+    let x32 = random_data(32, 2, 4242);
+    let mut tight = Index::new(
+        2,
+        Metric::L2,
+        Settings { r: 2, degree_slack: 1.0, l_build: 4, tune: Tune::Off, code_bits: 0, ..Settings::default() },
+    )
+    .unwrap();
+    tight.build_auto_ids(&x32, None).unwrap();
+    assert_eq!(tight.stats().unreachable, 0);
+    let out = tight.search(&x32[..2], 32, Effort::List(32)).unwrap();
+    assert!(out.ids.iter().all(|&id| id >= 0), "full-width search returned missing ids: {:?}", out.ids);
+
+    // 2. Deleting one duplicate from a 500-duplicate ring must not disconnect the rest of the ring.
+    let dups = vec![1.0f32; 500 * 4];
+    let mut dup_idx = Index::new(
+        4,
+        Metric::L2,
+        Settings { renumber: false, tune: Tune::Off, ..Settings::default() },
+    )
+    .unwrap();
+    dup_idx.build_auto_ids(&dups, None).unwrap();
+    assert_eq!(dup_idx.stats().unreachable, 0);
+    dup_idx.delete(250).unwrap();
+    assert_eq!(dup_idx.stats().unreachable, 0, "single delete must not disconnect duplicate ring");
+
+    // 3. adapt_queries() with question_links=On on all-zero L2 must preserve 0 unreachable.
+    let zeros = vec![0.0f32; 64 * 4];
+    let mut z_idx = Index::new(
+        4,
+        Metric::L2,
+        Settings { r: 4, l_build: 8, tune: Tune::Off, question_links: Switch::On, learned_effort: false, ..Settings::default() },
+    )
+    .unwrap();
+    z_idx.build_auto_ids(&zeros, Some(&zeros[..32 * 4])).unwrap();
+    assert_eq!(z_idx.stats().unreachable, 0);
+    z_idx.adapt_queries(&zeros[..32 * 4]).unwrap();
+    assert_eq!(z_idx.stats().unreachable, 0, "adapt_queries must preserve reachability");
+}
+
+#[test]
+fn codec_fidelity_scale_invariance_small_n_guard_budget_and_ip_overflow_start() {
+    // 1. Rescaling outlier data by 1e-9 must still trigger exact fallback (scale-relative tolerance).
+    let mut x1k = vec![0.0f32; 1_000];
+    for (i, v) in x1k.iter_mut().enumerate() {
+        *v = (i as f32) * 1e-9;
+    }
+    x1k[999] = 1e6 * 1e-9; // 1e6x outlier at tiny scale
+    let mut tiny_idx = Index::new(1, Metric::L2, Settings { r: 16, l_build: 32, ..Settings::default() }).unwrap();
+    tiny_idx.build_auto_ids(&x1k, None).unwrap();
+    assert_eq!(tiny_idx.settings().code_bits, 0, "1e-9 rescaled outlier must still fall back to code_bits=0");
+
+    // 2. Small-N (128 distinct rows) with 1e6 outlier must not be fooled by rerank=200 swallowing the pool.
+    let mut x128 = vec![0.0f32; 128];
+    for (i, v) in x128.iter_mut().enumerate() {
+        *v = i as f32;
+    }
+    x128[127] = 1_000_000.0;
+    let mut small_idx = Index::new(1, Metric::L2, Settings { r: 16, l_build: 32, ..Settings::default() }).unwrap();
+    small_idx.build_auto_ids(&x128, None).unwrap();
+    assert_eq!(small_idx.settings().code_bits, 0, "128-row outlier must fall back to exact walk, not rerank=200");
+
+    // 3. Explicit max_bytes_per_item budget must prevent check_codec_fidelity from exceeding RAM limit.
+    let d = 16;
+    let mut xb = vec![0.0f32; 500 * d];
+    for i in 0..500 {
+        for j in 0..d {
+            xb[i * d + j] = (i as f32) * 0.1 + (j as f32) * 0.01;
+        }
+    }
+    // Put a 1e7 outlier in EVERY coordinate of row 0 so even question_bits=32 collapses all other 499 items into bin 0.
+    xb[..d].fill(1e7);
+    let s_budget = Settings { r: 8, l_build: 24, max_bytes_per_item: 80, ..Settings::default() };
+    let mut b_idx = Index::new(d, Metric::L2, s_budget).unwrap();
+    b_idx.build_auto_ids(&xb, None).unwrap();
+    assert_ne!(b_idx.settings().code_bits, 0, "max_bytes_per_item=80 must block 120-byte exact fallback");
+    assert!(
+        b_idx.diagnostics().iter().any(|n| n.what.contains("failed") && n.what.contains("max_bytes_per_item")),
+        "expected honest budget-blocked failure diagnostic, got {:?}",
+        b_idx.diagnostics()
+    );
+
+    // 4. Metric::Ip with build_space=Same and extreme 1e20 rows must still exclude slot-0 zero row from start.
+    let x_ip = vec![0.0f32, 1e20, -1e20];
+    let mut ip_idx = Index::new(
+        1,
+        Metric::Ip,
+        Settings {
+            r: 2,
+            l_build: 4,
+            build_space: vindex::BuildSpaceKind::Same,
+            tune: Tune::Off,
+            code_bits: 0,
+            renumber: false,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    ip_idx.build_auto_ids(&x_ip, None).unwrap();
+    assert_ne!(ip_idx.stats().start, 0, "extreme 1e20 Ip rows must not leave exact-zero slot 0 as start");
+
+    // 5. Updating all items to zero and calling adapt_queries must clear stale positive item_gap baseline.
+    let mut z_up = Index::new(
+        1,
+        Metric::L2,
+        Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() },
+    )
+    .unwrap();
+    z_up.build_auto_ids(&[0.0, 1.0, 2.0, 3.0], None).unwrap();
+    assert!(z_up.item_gap().is_some());
+    for id in 0..4u64 {
+        z_up.update(id, &[0.0]).unwrap();
+    }
+    let rep = z_up.adapt_queries(&[5.0, 6.0]).unwrap();
+    assert_eq!(rep.ood_ratio, Some(1.0));
+    assert_eq!(z_up.item_gap(), None, "cached 0.0 item_gap after adapt_queries must invalidate old positive baseline");
+}
+
+#[test]
+fn multi_model_review_regressions_l2_ood_parity_determinism_small_classes_and_splice() {
+    // 1. Unit-normalized OOD dataset must produce matching ood_ratio and question_links on both Cos and L2.
+    let d = 16;
+    let mut x = random_data(500, d, 3101);
+    for row in x.chunks_mut(d) {
+        row[0] = row[0].abs() + 2.0; // items clustered in +x hemisphere
+        let n: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for v in row.iter_mut() {
+            *v /= n;
+        }
+    }
+    let mut q_ood = random_data(200, d, 3102);
+    for row in q_ood.chunks_mut(d) {
+        row[0] = -row[0].abs() - 2.0; // OOD queries in -x hemisphere
+        let n: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for v in row.iter_mut() {
+            *v /= n;
+        }
+    }
+    let mut cos_idx = Index::new(d, Metric::Cos, Settings { r: 12, l_build: 32, tune: Tune::Off, learned_effort: false, ..Settings::default() }).unwrap();
+    cos_idx.build_auto_ids(&x, Some(&q_ood)).unwrap();
+    let mut l2_idx = Index::new(d, Metric::L2, Settings { r: 12, l_build: 32, tune: Tune::Off, learned_effort: false, ..Settings::default() }).unwrap();
+    l2_idx.build_auto_ids(&x, Some(&q_ood)).unwrap();
+    let (r_cos, r_l2) = (cos_idx.stats().ood_ratio.unwrap(), l2_idx.stats().ood_ratio.unwrap());
+    assert!(
+        (r_cos - r_l2).abs() / r_cos.max(1.0) < 0.05,
+        "unit-normalized OOD ratio must match across Cos ({r_cos:.3}) and L2 ({r_l2:.3})"
+    );
+    assert!(cos_idx.stats().question_links && l2_idx.stats().question_links, "both Cos and L2 must enable question_links on OOD unit vectors");
+
+    // 2. Duplicate-heavy (67% exact dups) L2 dataset must still detect OOD queries via distinct-neighbor item_gap.
+    let mut xdup = Vec::with_capacity(600 * 4);
+    let base = random_data(200, 4, 3201);
+    for i in 0..600 {
+        let src = (i % 200) * 4;
+        xdup.extend_from_slice(&base[src..src + 4]);
+    }
+    let mut dup_ood = Index::new(4, Metric::L2, Settings { r: 12, l_build: 32, tune: Tune::Off, learned_effort: false, ..Settings::default() }).unwrap();
+    dup_ood.build_auto_ids(&xdup, None).unwrap();
+    assert!(dup_ood.item_gap().unwrap() > 0.0, "67%-duplicate L2 dataset must still measure positive distinct-neighbor item_gap");
+    let far_q = vec![100.0f32; 64 * 4];
+    let rep = dup_ood.adapt_queries(&far_q).unwrap();
+    assert!(rep.ood_ratio.unwrap() > 10.0 && rep.question_links, "OOD queries on duplicate-heavy L2 must still trigger question_links");
+
+    // 3. Codex 6.3 P1 #1: L2 [1,0,0,0,0] + delete(2) must not disconnect ID 0.
+    let mut sp_idx = Index::new(
+        1,
+        Metric::L2,
+        Settings { r: 2, l_build: 4, code_bits: 0, renumber: false, tune: Tune::Off, ..Settings::default() },
+    )
+    .unwrap();
+    sp_idx.build_auto_ids(&[1.0, 0.0, 0.0, 0.0, 0.0], None).unwrap();
+    sp_idx.delete(2).unwrap();
+    assert_eq!(sp_idx.stats().unreachable, 0);
+    let out = sp_idx.search(&[1.0], 4, Effort::List(4)).unwrap();
+    assert_eq!(out.ids[0], 0, "unique exact match ID 0 must remain reachable after duplicate delete");
+
+    // 4. Codex 6.3 P1 #3: 256 rows with 17 distinct classes + 1e6 outlier must catch SQ8 collapse.
+    let mut x17: Vec<f32> = (0..256).map(|i| (i % 16) as f32).collect();
+    x17[255] = 1_000_000.0;
+    let mut idx17 = Index::new(1, Metric::L2, Settings::default()).unwrap();
+    idx17.build_auto_ids(&x17, None).unwrap();
+    assert_eq!(idx17.settings().code_bits, 0, "17-class collapsed dataset must fall back to exact walk");
+
+    // 5. Fable F1 + Codex 6.3 P2 #6: check_codec_fidelity must be deterministic for a fixed seed.
+    let mut xdet: Vec<f32> = (0..128).map(|i| i as f32).collect();
+    xdet[127] = 11_500.0;
+    let mut first_cb = None;
+    for _ in 0..8 {
+        let mut di = Index::new(1, Metric::L2, Settings { seed: 7, ..Settings::default() }).unwrap();
+        di.build_auto_ids(&xdet, None).unwrap();
+        match first_cb {
+            None => first_cb = Some(di.settings().code_bits),
+            Some(cb) => assert_eq!(di.settings().code_bits, cb, "seeded codec selection must be deterministic"),
+        }
+    }
+
+    // 6. Codex 6.3 P2 #7 & #8: singleton build + add must not poison item_gap; extreme L2 OOD ratio stays finite.
+    let mut s1 = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    s1.build_auto_ids(&[1.0], Some(&[1.0])).unwrap();
+    s1.add(1, &[2.0]).unwrap();
+    assert!((s1.item_gap().unwrap() - 1.0).abs() < 1e-4, "singleton build must not poison item_gap after add");
+
+    let mut ex = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    ex.build_auto_ids(&[0.0, 1e-20], None).unwrap();
+    let ex_rep = ex.adapt_queries(&[1e20]).unwrap();
+    assert!(ex_rep.ood_ratio.unwrap().is_finite() && ex_rep.ood_ratio.unwrap() > 1e10);
+
+    // 7. Codex 6.2 P1: crafted out-of-range l2_gap bucket in usage.json must be rejected cleanly on load.
+    let dir = tmp_dir("bad-l2-gap-bucket");
+    ex.save(&dir).unwrap();
+    let snap = dir.join(fs::read_to_string(dir.join("CURRENT")).unwrap().trim());
+    let up = snap.join("usage.json");
+    let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&up).unwrap()).unwrap();
+    j["l2_gap"] = serde_json::json!({ "32767": 5 });
+    fs::write(&up, serde_json::to_vec(&j).unwrap()).unwrap();
+    assert!(Index::load(&dir, Numbers::Ram).is_err(), "out-of-range l2_gap bucket 32767 must be rejected");
+    let _ = fs::remove_dir_all(&dir);
+
+    // 8. Sign-off regressions: subnormal L2 save/load roundtrip (-1192 bucket), f64 item_gap on 1e20 & 1e-25,
+    //    duplicate delete [1,1,0,2,1] delete(1), cached 0.0 invalidation on add, and deterministic dup-ring build.
+    let mut sub = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    sub.build_auto_ids(&[0.0, 1.0, 2.0, 3.0], None).unwrap();
+    sub.search(&[f32::from_bits(1)], 1, Effort::List(4)).unwrap();
+    let dir_sub = tmp_dir("subnormal-l2-gap");
+    sub.save(&dir_sub).unwrap();
+    assert!(Index::load(&dir_sub, Numbers::Ram).is_ok(), "subnormal f32::from_bits(1) squared L2 gap must save and reload cleanly");
+    let _ = fs::remove_dir_all(&dir_sub);
+
+    // Extreme 1e20 and 1e-25 live L2 unlike_items stay accurate in f64 (no false OOD on 1e20, no None on 1e-25).
+    let mut big = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    big.build_auto_ids(&[0.0, 1e20, 2e20, 3e20], None).unwrap();
+    big.search(&[1.5e20], 1, Effort::List(4)).unwrap();
+    let big_u = big.usage_report().unlike_items.expect("1e20 L2 unlike_items");
+    assert!(big_u < 1.0, "in-distribution 1e20 L2 query must not false-trigger OOD, got {big_u:.3}");
+
+    let mut small = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    small.build_auto_ids(&[0.0, 1e-25, 2e-25, 3e-25], None).unwrap();
+    small.search(&[1.5e-25], 1, Effort::List(4)).unwrap();
+    let small_u = small.usage_report().unlike_items.expect("1e-25 L2 unlike_items must not vanish to None");
+    assert!(small_u < 1.0, "in-distribution 1e-25 L2 query must stay < 1.0, got {small_u:.3}");
+
+    // Codex 6.3 P1: [1,1,0,2,1] r=2 l_build=4 delete(1) must keep ID 2 reachable.
+    let mut dd = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, code_bits: 0, renumber: false, tune: Tune::Off, ..Settings::default() }).unwrap();
+    dd.build_auto_ids(&[1.0, 1.0, 0.0, 2.0, 1.0], None).unwrap();
+    dd.delete(1).unwrap();
+    assert_eq!(dd.stats().unreachable, 0, "duplicate delete on [1,1,0,2,1] must preserve 0 unreachable");
+
+    // Codex 6.3 P2: cached 0.0 all-duplicate baseline must invalidate immediately on adding a distinct item.
+    let mut zadd = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, code_bits: 0, tune: Tune::Off, learned_effort: false, ..Settings::default() }).unwrap();
+    zadd.build_auto_ids(&[0.0, 0.0], None).unwrap();
+    assert_eq!(zadd.item_gap(), None);
+    zadd.add(2, &[1.0]).unwrap();
+    assert!((zadd.item_gap().unwrap() - 1.0).abs() < 1e-4, "adding distinct item must invalidate cached 0.0 baseline");
+}

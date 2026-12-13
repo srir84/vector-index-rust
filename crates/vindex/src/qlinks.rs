@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 
 use crate::graph::Graph;
-use crate::metric::dot;
+use crate::metric::{dot, Metric};
 use crate::prune::{prune, BuildSpace, PruneScratch};
 use crate::rng::Rng;
 use crate::store::Store;
@@ -11,10 +11,20 @@ use crate::store::Store;
 /// How many questions and items the "do questions look unlike items?" test samples.
 pub const SAMPLE: usize = 256;
 
-/// The test: median angle distance from a sampled training question to its nearest item, over the median
-/// from a sampled item to its nearest other item (about 1.0 when questions look like items).
-/// Returns (ratio, the items' median, checks made).
-pub fn questions_unlike_items(store: &Store, alive: &[u32], train_q: &[f32], dim: usize, seed: u64) -> (f32, f32, u64) {
+/// The test: median distance from a sampled training question to its nearest item, over the median
+/// from a sampled item to its nearest distinct other item (about 1.0 when questions look like items).
+/// Uses squared L2 distance for `Metric::L2` and cosine angle (`1 - cos`, equal to `0.5 * l2sq` on unit
+/// vectors) for `Cos`/`Ip`, so the shared `ood_ratio = 1.5` threshold has identical scale across metrics.
+/// Returns `(ratio, the items' median, checks made)`; if all items are identical (`gap == 0`),
+/// returns `(1.0, 0.0, checks)`.
+pub fn questions_unlike_items(
+    store: &Store,
+    alive: &[u32],
+    train_q: &[f32],
+    dim: usize,
+    metric: Metric,
+    seed: u64,
+) -> (f32, f64, u64) {
     let nq = train_q.len() / dim;
     if alive.len() < 2 || nq == 0 {
         return (1.0, 0.0, 0);
@@ -22,27 +32,112 @@ pub fn questions_unlike_items(store: &Store, alive: &[u32], train_q: &[f32], dim
     let mut rng = Rng::new(seed);
     let qs = rng.sample(nq, SAMPLE.min(nq));
     let its = rng.sample(alive.len(), SAMPLE.min(alive.len()));
+    let checks = ((qs.len() + its.len()) * alive.len()) as u64;
+    if metric == Metric::L2 {
+        let mut dq: Vec<f64> =
+            qs.par_iter().map(|&i| nearest_l2_f64(store, alive, &train_q[i * dim..(i + 1) * dim], None)).collect();
+        let mut di: Vec<f64> =
+            its.par_iter().map(|&i| nearest_l2_f64(store, alive, store.row(alive[i] as usize), Some(i))).collect();
+        let gap64 = median_f64(&mut di);
+        if !(gap64 > 0.0 && gap64.is_finite()) {
+            return (1.0, 0.0, checks);
+        }
+        let q_med64 = median_f64(&mut dq);
+        let ratio = if q_med64.is_finite() {
+            let r64 = q_med64 / gap64;
+            if r64.is_finite() { r64.min(f32::MAX as f64) as f32 } else { f32::MAX }
+        } else {
+            1.0
+        };
+        return (ratio, gap64, checks);
+    }
     let inv_norm = inv_norms(store, alive);
     let mut dq: Vec<f32> =
         qs.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, &train_q[i * dim..(i + 1) * dim], None)).collect();
     let mut di: Vec<f32> =
         its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
-    let checks = ((qs.len() + its.len()) * alive.len()) as u64;
     let gap = median(&mut di);
-    (median(&mut dq) / gap.max(1e-12), gap, checks)
+    if !(gap > 0.0 && gap.is_finite()) {
+        return (1.0, 0.0, checks);
+    }
+    let q_med = median(&mut dq);
+    let ratio = if q_med.is_finite() {
+        let r64 = q_med as f64 / gap as f64;
+        if r64.is_finite() { r64.min(f32::MAX as f64) as f32 } else { f32::MAX }
+    } else {
+        1.0
+    };
+    (ratio, gap as f64, checks)
 }
 
-/// The second half of the test alone: the median angle distance from a sampled item to its nearest other item,
-/// for indexes built without the test (the usage stats compare questions with it). Returns (median, checks made).
-pub fn items_gap(store: &Store, alive: &[u32], seed: u64) -> (f32, u64) {
+/// The second half of the test alone: the median nearest-distinct-neighbor distance among sampled items
+/// (squared L2 for `Metric::L2`, cosine angle for `Cos`/`Ip`). Returns `(median_f64, checks made)`.
+pub fn items_gap(store: &Store, alive: &[u32], metric: Metric, seed: u64) -> (f64, u64) {
     if alive.len() < 2 {
         return (0.0, 0);
     }
     let its = Rng::new(seed).sample(alive.len(), SAMPLE.min(alive.len()));
+    let checks = (its.len() * alive.len()) as u64;
+    if metric == Metric::L2 {
+        let mut di: Vec<f64> =
+            its.par_iter().map(|&i| nearest_l2_f64(store, alive, store.row(alive[i] as usize), Some(i))).collect();
+        return (median_f64(&mut di), checks);
+    }
     let inv_norm = inv_norms(store, alive);
     let mut di: Vec<f32> =
         its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
-    (median(&mut di), (its.len() * alive.len()) as u64)
+    (median(&mut di) as f64, checks)
+}
+
+/// Squared L2 distance in `f64` to the nearest item (skipping position `skip`, and skipping exact
+/// bit-identical duplicates when measuring the item-to-item baseline `skip.is_some()` so duplicate-heavy
+/// data does not collapse `item_gap` to 0). Never overflows or underflows on finite `f32` inputs.
+fn nearest_l2_f64(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) -> f64 {
+    let mut best = f64::INFINITY;
+    for (i, &u) in alive.iter().enumerate() {
+        if Some(i) == skip {
+            continue;
+        }
+        let row = store.row(u as usize);
+        let d2_32 = Metric::L2.distance(v, row);
+        let d2 = if d2_32.is_finite() && d2_32 >= f32::MIN_POSITIVE {
+            d2_32 as f64
+        } else {
+            v.iter()
+                .zip(row)
+                .map(|(&a, &b)| {
+                    let t = a as f64 - b as f64;
+                    t * t
+                })
+                .sum::<f64>()
+        };
+        if skip.is_some() && d2 == 0.0 {
+            continue;
+        }
+        if d2 < best {
+            best = d2;
+        }
+    }
+    if best.is_finite() {
+        best.max(0.0)
+    } else if skip.is_some() {
+        0.0 // every other item was an exact duplicate
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn median_f64(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
 }
 
 fn inv_norms(store: &Store, alive: &[u32]) -> Vec<f64> {
@@ -70,6 +165,9 @@ fn nearest_angle(store: &Store, alive: &[u32], inv_norm: &[f64], v: &[f32], skip
             continue;
         }
         let row = store.row(u as usize);
+        if skip.is_some() && crate::index::rows_bit_equal(v, row) {
+            continue;
+        }
         let d = dot(v, row);
         let d64 = if d.is_finite() {
             d as f64
@@ -81,7 +179,13 @@ fn nearest_angle(store: &Store, alive: &[u32], inv_norm: &[f64], v: &[f32], skip
             best = c;
         }
     }
-    if best.is_finite() { (1.0 - best) as f32 } else { 1.0 }
+    if best.is_finite() {
+        (1.0 - best) as f32
+    } else if skip.is_some() {
+        0.0 // every other item was an exact duplicate
+    } else {
+        1.0
+    }
 }
 
 /// numpy's median: the middle value, or the mean of the two middle values.

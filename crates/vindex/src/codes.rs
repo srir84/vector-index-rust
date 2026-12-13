@@ -230,12 +230,14 @@ impl Codes {
             out.qn2 = 0.0;
             out.use_f64 = !c32.is_finite();
         }
+        // Guard against f32 accumulator/offset overflow across all query widths (32, 16, 8).
+        let worst_sum = top * self.levels() as f64 * self.dim.max(1) as f64;
+        if out.c.abs() + worst_sum > (f32::MAX as f64) * 0.5 || !worst_sum.is_finite() {
+            out.use_f64 = true;
+        }
         if self.qbits == 32 {
             out.scale = 1.0;
             out.scale_f32 = 1.0;
-            if top * 255.0 * self.dim.max(1) as f64 > (f32::MAX as f64) * 0.5 {
-                out.use_f64 = true;
-            }
             return;
         }
         // Integer query quantization: keep worst-case `dim`-element dot sum strictly inside `i32`.
@@ -271,6 +273,7 @@ impl Codes {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn prepare_search(&self, q: &[f32], out: &mut Prepared) {
         self.prepare(q, out);
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -376,7 +379,7 @@ impl Codes {
     }
 
     /// `distance(p, slot)` for several copies at once, each to the last bit as `distance` gives it.
-    #[inline]
+    #[inline(always)]
     pub fn distance_n<const N: usize>(&self, p: &Prepared, slots: [usize; N]) -> [f32; N] {
         if !p.use_f64 {
             let dots = self.sums_f32(p, slots.map(|u| self.row(u)));

@@ -14,8 +14,9 @@ struct Entry {
 
 const OPENED: u32 = 1 << 31;
 
-/// The walk's list. Equal distances keep arrival order reversed (a new entry goes before equal ones),
-/// as in the prototype's `list_insert`. Slots must be below 2^31 (the top bit is the "opened" mark).
+/// The walk's list. Equal distances keep arrival order (first come, first kept) so flat-score regions
+/// terminate cleanly instead of endlessly evicting earlier ties. Slots must be below 2^31 (the top bit is
+/// the "opened" mark).
 #[derive(Default)]
 pub struct SortedList {
     e: Vec<Entry>,
@@ -63,10 +64,17 @@ impl SortedList {
     pub fn insert(&mut self, d: f32, id: u32) {
         debug_assert!(id < OPENED);
         let size = self.size;
-        if size == self.cap && self.e[size - 1].d < d {
+        if d.is_nan() {
+            if size < self.cap {
+                self.e[size] = Entry { d, tag: id };
+                self.size = size + 1;
+            }
             return;
         }
-        let lo = lower_bound(&self.e[..size], d);
+        if size == self.cap && d >= self.e[size - 1].d {
+            return;
+        }
+        let lo = upper_bound(&self.e[..size], d);
         let last = if size < self.cap { size } else { self.cap - 1 };
         if last > lo {
             self.e.copy_within(lo..last, lo + 1);
@@ -101,19 +109,19 @@ impl SortedList {
     }
 }
 
-/// First position whose distance is not below `d`, by halving without unpredictable branches.
+/// First position whose distance is strictly above `d`, by halving without unpredictable branches.
 #[inline]
-fn lower_bound(e: &[Entry], d: f32) -> usize {
+fn upper_bound(e: &[Entry], d: f32) -> usize {
     if e.is_empty() {
         return 0;
     }
     let (mut lo, mut n) = (0usize, e.len());
     while n > 1 {
         let half = n / 2;
-        lo = if e[lo + half].d < d { lo + half } else { lo };
+        lo = if e[lo + half].d <= d { lo + half } else { lo };
         n -= half;
     }
-    lo + (e[lo].d < d) as usize
+    lo + (e[lo].d <= d) as usize
 }
 
 /// "Seen in this search" marks, reset by bumping a stamp instead of clearing the array.
@@ -271,10 +279,10 @@ pub fn walk_with<S: Score, const CHECK_ALIVE: bool>(
 
 #[inline]
 fn payload_index(key: u64) -> usize {
-    (!(key as u32)) as usize
+    (key as u32) as usize
 }
 
-// Each heap key orders by distance, then reverse arrival. Payloads stay in one array.
+// Each heap key orders by distance, then arrival order (first come, first kept). Payloads stay in one array.
 #[derive(Default)]
 struct BeamHeaps {
     items: Vec<Entry>,
@@ -292,7 +300,7 @@ impl BeamHeaps {
     fn add<const RECORD: bool>(&mut self, id: u32, d: f32, limit: usize) {
         let bits = if d == 0.0 { 0 } else { d.to_bits() };
         let order = if bits >> 31 != 0 { !bits } else { bits ^ (1 << 31) };
-        let key = (u64::from(order) << 32) | u64::from(!(self.items.len() as u32));
+        let key = (u64::from(order) << 32) | u64::from(self.items.len() as u32);
         if RECORD && key > self.cutoff {
             return;
         }
@@ -385,12 +393,13 @@ impl BeamHeaps {
                 } else {
                     None
                 };
+                let has_bound = matches!(worst, Some(k) if k != u64::MAX);
                 let radius = match worst {
                     Some(key) if key != u64::MAX => self.items[payload_index(key)].d,
                     _ => f32::INFINITY,
                 };
                 for (&d, &v) in ds.iter().zip(ids) {
-                    if d > radius {
+                    if has_bound && d >= radius {
                         continue;
                     }
                     if d.is_nan() {
@@ -589,7 +598,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_keeps_order_drops_the_farthest_and_puts_new_ties_first() {
+    fn list_keeps_order_drops_the_farthest_and_keeps_first_arrival_on_ties() {
         let mut l = SortedList::default();
         l.reset(3);
         for (d, i) in [(0.5, 1), (0.2, 2), (0.9, 3), (0.1, 4), (0.95, 5)] {
@@ -597,13 +606,51 @@ mod tests {
         }
         let ids = |l: &SortedList| (0..l.size).map(|j| l.id(j)).collect::<Vec<_>>();
         assert_eq!(ids(&l), [4, 2, 1]);
+        // Equal to an interior entry: inserts after existing equal entries (FIFO).
         l.insert(0.2, 6);
-        assert_eq!(ids(&l), [4, 6, 2]);
-        // equal to the last entry of a full list: goes in before it, and the last one drops out
+        assert_eq!(ids(&l), [4, 2, 6]);
+        // Equal to the last entry of a full list: rejected so flat-score walks terminate.
         l.insert(0.2, 7);
-        assert_eq!(ids(&l), [4, 7, 6]);
+        assert_eq!(ids(&l), [4, 2, 6]);
         l.shrink_cap(2);
-        assert_eq!(ids(&l), [4, 7]);
+        assert_eq!(ids(&l), [4, 2]);
+        // NaN inserted into a non-full list must never jump ahead of finite entries at index 0.
+        let mut ln = SortedList::default();
+        ln.reset(4);
+        ln.insert(0.5, 1);
+        ln.insert(f32::NAN, 99);
+        ln.insert(0.2, 2);
+        assert_eq!(ln.id(0), 2);
+        assert_eq!(ln.id(1), 1);
+    }
+
+    #[test]
+    fn flat_score_walk_terminates_within_beam_degree_bound() {
+        let n = 4_000;
+        let deg = 16;
+        let mut g = Graph::new(n, deg);
+        for u in 0..n {
+            let links: Vec<u32> = (1..=deg).map(|j| ((u + j * 13 + 7) % n) as u32).collect();
+            g.set_links(u, &links);
+            g.alive[u] = 1;
+        }
+        let limit = 32;
+        let bound = 1 + (limit as u64) * (deg as u64);
+        let mut score = |_i: u32| 0.0f32;
+        let mut a = Scratch::default();
+        a.list.reset(64);
+        a.visited.begin(n);
+        let c_sorted = seed(&g, &mut a.list, &mut a.visited, &[0], &mut score)
+            + walk_with::<_, false>(&g, &mut a.list, &mut a.visited, &mut score, limit, None).0;
+        assert!(c_sorted <= bound, "sorted flat walk did {c_sorted} checks > bound {bound}");
+
+        let mut b = Scratch::default();
+        b.list.reset(64);
+        b.visited.begin(n);
+        let c_heap = heap_walk_with::<_, false>(&g, 0, &mut b.visited, &mut score, &mut b.list, limit, 10, true, |_| limit)
+            .expect("finite flat walk");
+        assert_eq!(c_heap, c_sorted);
+        assert!(c_heap <= bound, "heap flat walk did {c_heap} checks > bound {bound}");
     }
 
     #[test]
