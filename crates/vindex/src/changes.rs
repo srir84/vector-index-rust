@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::build::{back_links, out_links_batch, out_links_one, LinkScratch};
+use crate::build::{back_links, back_links_tracked, out_links_batch, out_links_one, LinkScratch};
 use crate::graph::Graph;
 use crate::index::{space_of, BuildHealth, Error, Index, Repair, Result, Tune, NO_ID};
 use crate::metric::{normalize, Metric};
@@ -579,6 +579,7 @@ impl Index {
 
         let live_before = self.slot_of.len().saturating_sub(to_link.len()).max(1);
         let mut any_new_unlinked = false;
+        let mut any_evicted = false;
         if !to_link.is_empty() {
             let (r, l, alpha, max_batch_frac) = (self.s.r, self.s.l_build, self.s.alpha, self.s.max_batch_frac);
             let start = self.start;
@@ -596,7 +597,7 @@ impl Index {
                     graph.set_links(u as usize, out);
                     graph.alive[u as usize] = 1;
                 }
-                back_links(graph, &sp, batch, r, alpha);
+                any_evicted |= back_links_tracked(graph, &sp, batch, r, alpha);
                 if !any_new_unlinked {
                     for &u in batch {
                         let has_back = graph.links(u as usize).iter().any(|&t| graph.links(t as usize).contains(&u));
@@ -611,9 +612,9 @@ impl Index {
             self.change_checks += checks;
         }
 
-        // Run full-graph reachability repair when root changed, deletes preceded this batch, any new item
-        // received no back-link, or the batch is large enough (>=10% of graph) to amortize the O(N) BFS.
-        let run_reach = rerooted || force_reachability || any_new_unlinked || k.saturating_mul(10) >= live_before;
+        // Run reachability repair whenever root changed, deletes preceded this batch, back-link pruning
+        // evicted an existing edge, or any new item received no back-link. Otherwise reachability cannot degrade.
+        let run_reach = rerooted || force_reachability || any_evicted || any_new_unlinked;
         let repaired = if run_reach { Some(self.repair_reachability_only()) } else { None };
         self.note_changes(k);
         if let Some(remaining) = repaired {
@@ -1171,7 +1172,7 @@ mod tests {
         let x128: Vec<f32> = (0..128).map(|i| i as f32).collect();
         let ids128: Vec<u64> = (0..128).collect();
         let s_tight = Settings { r: 2, l_build: 8, code_bits: 0, learned_effort: false, ..Settings::default() };
-        let mut idx2 = Index::new(1, Metric::L2, s_tight).unwrap();
+        let mut idx2 = Index::new(1, Metric::L2, s_tight.clone()).unwrap();
         idx2.build(&x128, &ids128, None).unwrap();
         let del: Vec<u64> = (1..127).collect();
         idx2.delete_batch(&del).unwrap();
@@ -1215,5 +1216,20 @@ mod tests {
         idx4.delete_batch(&dup_del).unwrap();
         idx4.check_invariants();
         assert_eq!(idx4.stats().unreachable, 0);
+
+        // 6. Codex R2 sign-off P0: small add_batch whose back-link pruning evicts an existing edge
+        //    on a tight r=2 graph must trigger reachability repair and keep 128/128 recall@1.
+        let mut line2 = vec![0.0f32; 128 * 2];
+        for i in 0..128 {
+            line2[i * 2] = i as f32;
+        }
+        let mut idx5 = Index::new(2, Metric::L2, s_tight).unwrap();
+        idx5.build(&line2, &ids128, None).unwrap();
+        idx5.add_batch(&[128, 129], &[63.0, 0.5, 63.0, -0.5]).unwrap();
+        idx5.check_invariants();
+        assert_eq!(idx5.stats().unreachable, 0);
+        let out5 = idx5.search(&line2, 1, Effort::List(130)).unwrap();
+        let hits5 = out5.ids.iter().enumerate().filter(|&(i, &id)| id == i as i64).count();
+        assert_eq!(hits5, 128, "expected 128/128 recall@1 after tight r=2 add_batch");
     }
 }
