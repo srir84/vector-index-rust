@@ -1057,4 +1057,40 @@ fn multi_model_review_regressions_l2_ood_parity_determinism_small_classes_and_sp
     fs::write(&up, serde_json::to_vec(&j).unwrap()).unwrap();
     assert!(Index::load(&dir, Numbers::Ram).is_err(), "out-of-range l2_gap bucket 32767 must be rejected");
     let _ = fs::remove_dir_all(&dir);
+
+    // 8. Sign-off regressions: subnormal L2 save/load roundtrip (-1192 bucket), f64 item_gap on 1e20 & 1e-25,
+    //    duplicate delete [1,1,0,2,1] delete(1), cached 0.0 invalidation on add, and deterministic dup-ring build.
+    let mut sub = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    sub.build_auto_ids(&[0.0, 1.0, 2.0, 3.0], None).unwrap();
+    sub.search(&[f32::from_bits(1)], 1, Effort::List(4)).unwrap();
+    let dir_sub = tmp_dir("subnormal-l2-gap");
+    sub.save(&dir_sub).unwrap();
+    assert!(Index::load(&dir_sub, Numbers::Ram).is_ok(), "subnormal f32::from_bits(1) squared L2 gap must save and reload cleanly");
+    let _ = fs::remove_dir_all(&dir_sub);
+
+    // Extreme 1e20 and 1e-25 live L2 unlike_items stay accurate in f64 (no false OOD on 1e20, no None on 1e-25).
+    let mut big = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    big.build_auto_ids(&[0.0, 1e20, 2e20, 3e20], None).unwrap();
+    big.search(&[1.5e20], 1, Effort::List(4)).unwrap();
+    let big_u = big.usage_report().unlike_items.expect("1e20 L2 unlike_items");
+    assert!(big_u < 1.0, "in-distribution 1e20 L2 query must not false-trigger OOD, got {big_u:.3}");
+
+    let mut small = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, tune: Tune::Off, code_bits: 0, learned_effort: false, ..Settings::default() }).unwrap();
+    small.build_auto_ids(&[0.0, 1e-25, 2e-25, 3e-25], None).unwrap();
+    small.search(&[1.5e-25], 1, Effort::List(4)).unwrap();
+    let small_u = small.usage_report().unlike_items.expect("1e-25 L2 unlike_items must not vanish to None");
+    assert!(small_u < 1.0, "in-distribution 1e-25 L2 query must stay < 1.0, got {small_u:.3}");
+
+    // Codex 6.3 P1: [1,1,0,2,1] r=2 l_build=4 delete(1) must keep ID 2 reachable.
+    let mut dd = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, code_bits: 0, renumber: false, tune: Tune::Off, ..Settings::default() }).unwrap();
+    dd.build_auto_ids(&[1.0, 1.0, 0.0, 2.0, 1.0], None).unwrap();
+    dd.delete(1).unwrap();
+    assert_eq!(dd.stats().unreachable, 0, "duplicate delete on [1,1,0,2,1] must preserve 0 unreachable");
+
+    // Codex 6.3 P2: cached 0.0 all-duplicate baseline must invalidate immediately on adding a distinct item.
+    let mut zadd = Index::new(1, Metric::L2, Settings { r: 2, l_build: 4, code_bits: 0, tune: Tune::Off, learned_effort: false, ..Settings::default() }).unwrap();
+    zadd.build_auto_ids(&[0.0, 0.0], None).unwrap();
+    assert_eq!(zadd.item_gap(), None);
+    zadd.add(2, &[1.0]).unwrap();
+    assert!((zadd.item_gap().unwrap() - 1.0).abs() < 1e-4, "adding distinct item must invalidate cached 0.0 baseline");
 }

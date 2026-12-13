@@ -56,7 +56,7 @@ impl Index {
         }
 
         // real questions unlike the items while question links are off (uses cached baseline only; never scans)
-        let use_report = self.usage_report_with_gap(self.cached_item_gap());
+        let use_report = self.usage_report_with_gap(self.cached_item_gap_f64());
         if let Some(u) = use_report.unlike_items {
             if !links_on && self.s.question_links != Switch::Off && u > self.s.ood_ratio as f64 {
                 out.push(note(
@@ -100,7 +100,7 @@ impl Index {
                 out.push(note(
                     "Some indexed items are unreachable from the graph entry point.".into(),
                     format!(
-                        "{} of {} items ({:.1}%) had no directed path from start after build.",
+                        "{} of {} items ({:.1}%) had no directed path from start after the last build or repair.",
                         h.unreachable,
                         h.live_items,
                         100.0 * h.unreachable as f64 / h.live_items as f64,

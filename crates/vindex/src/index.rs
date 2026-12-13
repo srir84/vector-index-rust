@@ -402,8 +402,8 @@ pub struct Index {
     pub(crate) link_scratch: crate::build::LinkScratch,
     /// Usage counters and spot checks, merged once per search call.
     pub(crate) monitor: Mutex<Monitor>,
-    /// Cached `(median_item_gap, generation)` baseline (invalidated after heavy churn or `adapt_queries`).
-    pub(crate) item_gap: Mutex<Option<(f32, u64)>>,
+    /// Cached `(median_item_gap_f64, generation)` baseline (invalidated after heavy churn or `adapt_queries`).
+    pub(crate) item_gap: Mutex<Option<(f64, u64)>>,
     /// What build-time autotuning tried and chose, when `tune == Tune::Auto` ran.
     pub(crate) tuning: Option<Tuning>,
     /// Cached build-time structural and quantization health (in-memory only; never persisted).
@@ -1662,7 +1662,9 @@ impl Index {
         }
 
         // 1. Wire exact-duplicate rings: each duplicate links to the next member in its class (1 slot).
+        //    Sort groups by first member so ring attachment order is 100% deterministic across builds.
         //    Retry any edge rejected on the first pass (tight `r=2`) once sibling ring edges raise in-degrees.
+        dup_groups.sort_unstable_by_key(|g| g[0]);
         let mut indeg = if !dup_groups.is_empty() || self.metric == Metric::Ip {
             self.graph.in_degrees(n)
         } else {
@@ -1898,14 +1900,15 @@ impl Index {
             (res, checks)
         };
 
-        // Return raw `(sum_recall, zero_hit_count, counted_probes, checks)` so Stage 2 merges without re-evaluating Stage 1.
-        let eval_raw = |codes: &Codes, probes: &[u32], truth: &[(usize, f64, f64, usize)], rerank: usize| -> (f64, usize, usize, u64) {
-            let (sum_r, zeros, counted) = probes
+        // Reduce exact integer `(hits, total_k, zero_hits, counted)` so recall is bit-deterministic across
+        // any Rayon thread count (immune to floating-point parallel reduction order).
+        let eval_raw = |codes: &Codes, probes: &[u32], truth: &[(usize, f64, f64, usize)], rerank: usize| -> (u64, u64, usize, usize, u64) {
+            let (sum_hits, sum_k, zeros, counted) = probes
                 .par_iter()
                 .zip(truth)
                 .map(|(&p, &(k, tk, tol, n_strict))| {
                     if k == 0 {
-                        return (0.0f64, 0usize, 0usize);
+                        return (0u64, 0u64, 0usize, 0usize);
                     }
                     let pc = class_of[p as usize];
                     let q = store.row(p as usize);
@@ -1952,19 +1955,18 @@ impl Index {
                             tie_hits += 1;
                         }
                     }
-                    let hits = strict_hits + tie_hits.min(k.saturating_sub(n_strict));
-                    let r = (hits as f64 / k as f64).min(1.0);
-                    (r, usize::from(hits == 0), 1usize)
+                    let hits = (strict_hits + tie_hits.min(k.saturating_sub(n_strict))).min(k);
+                    (hits as u64, k as u64, usize::from(hits == 0), 1usize)
                 })
-                .reduce(|| (0.0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+                .reduce(|| (0, 0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3));
             let checks = (probes.len() * ref_slots.len()) as u64;
-            (sum_r, zeros, counted, checks)
+            (sum_hits, sum_k, zeros, counted, checks)
         };
-        let finalize = |sum_r: f64, zeros: usize, counted: usize| -> (f64, f64) {
-            if counted == 0 {
+        let finalize = |sum_hits: u64, sum_k: u64, zeros: usize, counted: usize| -> (f64, f64) {
+            if counted == 0 || sum_k == 0 {
                 (1.0, 0.0)
             } else {
-                (sum_r / counted as f64, zeros as f64 / counted as f64)
+                (sum_hits as f64 / sum_k as f64, zeros as f64 / counted as f64)
             }
         };
 
@@ -1977,9 +1979,9 @@ impl Index {
         let fast_n = FAST_PROBES.min(all_probes.len());
         let (mut truth, c_t1) = compute_truth(&all_probes[..fast_n]);
         self.build_checks += c_t1;
-        let (sr1, z1_cnt, n1, c_e1) = eval_raw(&codes, &all_probes[..fast_n], &truth, orig_rr);
+        let (h1, k1, z1_cnt, n1, c_e1) = eval_raw(&codes, &all_probes[..fast_n], &truth, orig_rr);
         self.build_checks += c_e1;
-        let (r1, z1) = finalize(sr1, z1_cnt, n1);
+        let (r1, z1) = finalize(h1, k1, z1_cnt, n1);
         if r1 >= FAST_RECALL && z1 == 0.0 {
             self.codes = Some(codes);
             return (fast_n, r1, z1, None, true);
@@ -1989,10 +1991,10 @@ impl Index {
         let (init_r, init_z) = if all_probes.len() > fast_n {
             let (t2, c_t2) = compute_truth(&all_probes[fast_n..]);
             self.build_checks += c_t2;
-            let (sr2, z2_cnt, n2, c_e2) = eval_raw(&codes, &all_probes[fast_n..], &t2, orig_rr);
+            let (h2, k2, z2_cnt, n2, c_e2) = eval_raw(&codes, &all_probes[fast_n..], &t2, orig_rr);
             self.build_checks += c_e2;
             truth.extend(t2);
-            finalize(sr1 + sr2, z1_cnt + z2_cnt, n1 + n2)
+            finalize(h1 + h2, k1 + k2, z1_cnt + z2_cnt, n1 + n2)
         } else {
             (r1, z1)
         };
@@ -2006,9 +2008,9 @@ impl Index {
         let mut cur_r = init_r;
         if self.s.code_bits == 8 && self.s.question_bits != 32 {
             codes.qbits = 32;
-            let (sr32, z32_cnt, n32, c32) = eval_raw(&codes, &all_probes, &truth, orig_rr);
+            let (h32, k32, z32_cnt, n32, c32) = eval_raw(&codes, &all_probes, &truth, orig_rr);
             self.build_checks += c32;
-            let (r32, z32) = finalize(sr32, z32_cnt, n32);
+            let (r32, z32) = finalize(h32, k32, z32_cnt, n32);
             if passes(r32, z32) {
                 self.s.question_bits = 32;
                 self.codes = Some(codes);
@@ -2025,9 +2027,9 @@ impl Index {
         let mut best_rr200 = false;
         if orig_rr < 200 && ref_slots.len() >= 1_000 && cur_r >= 0.50 {
             codes.qbits = if best_q32 { 32 } else { orig_qbits };
-            let (sr200, z200_cnt, n200, c200) = eval_raw(&codes, &all_probes, &truth, 200);
+            let (h200, k200, z200_cnt, n200, c200) = eval_raw(&codes, &all_probes, &truth, 200);
             self.build_checks += c200;
-            let (r200, z200) = finalize(sr200, z200_cnt, n200);
+            let (r200, z200) = finalize(h200, k200, z200_cnt, n200);
             if passes(r200, z200) {
                 self.s.rerank = 200;
                 if best_q32 {
@@ -2235,7 +2237,7 @@ impl Index {
                 if let Some(t0) = t0 {
                     let gap = if r.n > 0 {
                         if l2 {
-                            let g64 = if od[0].is_finite() && od[0] > 0.0 {
+                            let g64 = if od[0].is_finite() && od[0] >= f32::MIN_POSITIVE {
                                 od[0] as f64
                             } else {
                                 l2sq_f64(qrow, self.store.row(oi[0] as usize))
@@ -2510,32 +2512,40 @@ impl Index {
 
     /// The usage counters with the numbers worth reading worked out.
     pub fn usage_report(&self) -> UsageReport {
-        self.usage_report_with_gap(self.item_gap())
+        self.usage_report_with_gap(self.item_gap_f64())
     }
 
-    /// Build a `UsageReport` using the supplied `item_gap` baseline (using scale-free `l2_gap` on `Metric::L2`).
-    pub(crate) fn usage_report_with_gap(&self, item_gap: Option<f32>) -> UsageReport {
+    /// Build a `UsageReport` using the supplied `f64` `item_gap` baseline (using scale-free `l2_gap` on `Metric::L2`).
+    pub(crate) fn usage_report_with_gap(&self, item_gap: Option<f64>) -> UsageReport {
         let m = self.monitor();
-        let mut rep = m.usage.report(item_gap);
+        let gap_f32 = item_gap.and_then(|g| {
+            let g32 = g as f32;
+            (g32 > 0.0 && g32.is_finite()).then_some(g32)
+        });
+        let mut rep = m.usage.report(gap_f32);
         if self.metric == Metric::L2 {
             rep.unlike_items = match (crate::usage::l2_gap_median(&m.l2_gap), item_gap) {
-                (Some(med), Some(g)) if g > 0.0 => Some(med / g as f64),
+                (Some(med), Some(g)) if g > 0.0 && g.is_finite() => Some(med / g),
                 _ => None,
             };
         }
         rep
     }
 
-    /// Cached item-gap baseline without triggering a scan (used by `diagnostics()`).
-    pub(crate) fn cached_item_gap(&self) -> Option<f32> {
+    /// Cached `f64` item-gap baseline without triggering a scan (used by `diagnostics()` and `save()`).
+    pub(crate) fn cached_item_gap_f64(&self) -> Option<f64> {
         self.cached_item_gap_entry().flatten()
     }
 
-    /// Returns `Some(gap_opt)` if a fresh cached baseline exists (including a cached 0.0 for duplicate items),
-    /// or `None` if uncomputed or invalidated by heavy churn.
-    fn cached_item_gap_entry(&self) -> Option<Option<f32>> {
+    /// Returns `Some(gap_opt)` if a fresh cached baseline exists (including a cached 0.0 for all-duplicate items
+    /// at the exact current generation), or `None` if uncomputed or invalidated by mutations.
+    fn cached_item_gap_entry(&self) -> Option<Option<f64>> {
         let guard = self.item_gap.lock().unwrap_or_else(|e| e.into_inner());
         let (g, gen) = (*guard)?;
+        // Invalidate a cached 0.0 all-duplicate baseline immediately on any mutation so adding a distinct item refreshes it.
+        if g == 0.0 && gen != self.generation {
+            return None;
+        }
         let stale_limit = (self.slot_of.len() / 10).max(64) as u64;
         if self.generation.saturating_sub(gen) > stale_limit {
             return None;
@@ -2543,9 +2553,8 @@ impl Index {
         Some((g > 0.0 && g.is_finite()).then_some(g))
     }
 
-    /// The items' own median angle distance to their nearest other item (see `item_gap`); worked out on a
-    /// sample of 256 items and refreshed if heavy mutations invalidated the cached value.
-    pub fn item_gap(&self) -> Option<f32> {
+    /// Internal `f64` nearest-distinct-neighbor baseline (preserves full squared-L2 dynamic range `1e-90..1e80`).
+    fn item_gap_f64(&self) -> Option<f64> {
         if self.slot_of.len() < 2 {
             return None;
         }
@@ -2560,6 +2569,15 @@ impl Index {
         } else {
             None
         }
+    }
+
+    /// The items' own median nearest-distinct-neighbor distance (squared L2 for `Metric::L2`, cosine angle
+    /// `1 - cos` for `Cos`/`Ip`); worked out on a sample of 256 items and refreshed if mutations invalidated it.
+    pub fn item_gap(&self) -> Option<f32> {
+        self.item_gap_f64().and_then(|g| {
+            let g32 = g.min(f32::MAX as f64) as f32;
+            (g32 > 0.0 && g32.is_finite()).then_some(g32)
+        })
     }
 
     pub fn stats(&self) -> Stats {
@@ -3009,7 +3027,7 @@ mod tests {
             if metric != Metric::L2 {
                 assert_eq!(u.gap.iter().sum::<u64>(), 79);
             } else {
-                assert_eq!(u.gap.iter().sum::<u64>(), 0, "L2 stores Euclidean gaps in l2_gap, not angular Usage::gap");
+                assert_eq!(u.gap.iter().sum::<u64>(), 0, "L2 stores squared-L2 gaps in l2_gap, not angular Usage::gap");
             }
             let r = a.usage_report();
             assert!(r.unlike_items.unwrap() > 0.0 && r.typical_ms.unwrap() > 0.0);

@@ -299,14 +299,14 @@ impl Index {
         let checks = delete_repair(&mut self.graph, &sp, self.start, u, l, r, alpha, nr, self.s.repair, &mut ls);
         self.link_scratch = ls;
         self.change_checks += checks;
+        let mut repaired_unreachable: Option<usize> = None;
         if !dup_nbrs.is_empty() {
             // Splice every former predecessor of `u` to the ring successor (last duplicate neighbor) and
-            // chain `u`'s duplicate neighbors together without blindly overwriting live edges.
-            // If any splice hits a full adjacency list of live neighbors, invoke spanning-tree-protected
-            // reachability repair so no unrelated item is ever disconnected.
+            // chain `u`'s duplicate neighbors together without blindly overwriting live edges, then run
+            // spanning-tree-protected reachability repair so neither splicing nor delete_repair can
+            // disconnect any surviving item on duplicate-heavy graphs.
             let ring_succ = *dup_nbrs.last().unwrap();
             let slots = self.graph.slots;
-            let mut needs_reachability_repair = false;
             let mut ensure_edge = |src: u32, dst: u32| {
                 if src == dst || slots == 0 || !self.graph.is_alive(src as usize) || !self.graph.is_alive(dst as usize) {
                     return;
@@ -324,8 +324,6 @@ impl Index {
                     self.graph.deg[src as usize] = (deg + 1) as u32;
                 } else if let Some(pos) = (0..deg).find(|&j| !self.graph.is_alive(self.graph.nbrs[base + j] as usize)) {
                     self.graph.nbrs[base + pos] = dst;
-                } else {
-                    needs_reachability_repair = true;
                 }
             };
             for &pred in &dup_preds {
@@ -336,15 +334,18 @@ impl Index {
                     ensure_edge(dup_nbrs[w], dup_nbrs[(w + 1) % dup_nbrs.len()]);
                 }
             }
-            if needs_reachability_repair {
-                let remaining = self.repair_reachability_only();
-                self.record_reachability_health(remaining);
-            }
+            repaired_unreachable = Some(self.repair_reachability_only());
         }
         self.ext[u as usize] = NO_ID;
         self.pending_free.push(u);
         if count_change {
             self.note_change();
+        }
+        if let Some(remaining) = repaired_unreachable {
+            // Stamp health AFTER `note_change()` increments generation (unless a qlinks refresh already stamped it).
+            if self.build_health.as_ref().is_none_or(|h| h.generation != self.generation) {
+                self.record_reachability_health(remaining);
+            }
         }
         Ok(u)
     }

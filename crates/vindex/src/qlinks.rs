@@ -24,7 +24,7 @@ pub fn questions_unlike_items(
     dim: usize,
     metric: Metric,
     seed: u64,
-) -> (f32, f32, u64) {
+) -> (f32, f64, u64) {
     let nq = train_q.len() / dim;
     if alive.len() < 2 || nq == 0 {
         return (1.0, 0.0, 0);
@@ -49,8 +49,7 @@ pub fn questions_unlike_items(
         } else {
             1.0
         };
-        let gap32 = if gap64 <= f32::MAX as f64 { gap64 as f32 } else { f32::MAX };
-        return (ratio, gap32, checks);
+        return (ratio, gap64, checks);
     }
     let inv_norm = inv_norms(store, alive);
     let mut dq: Vec<f32> =
@@ -68,12 +67,12 @@ pub fn questions_unlike_items(
     } else {
         1.0
     };
-    (ratio, gap, checks)
+    (ratio, gap as f64, checks)
 }
 
 /// The second half of the test alone: the median nearest-distinct-neighbor distance among sampled items
-/// (squared L2 for `Metric::L2`, cosine angle for `Cos`/`Ip`). Returns `(median, checks made)`.
-pub fn items_gap(store: &Store, alive: &[u32], metric: Metric, seed: u64) -> (f32, u64) {
+/// (squared L2 for `Metric::L2`, cosine angle for `Cos`/`Ip`). Returns `(median_f64, checks made)`.
+pub fn items_gap(store: &Store, alive: &[u32], metric: Metric, seed: u64) -> (f64, u64) {
     if alive.len() < 2 {
         return (0.0, 0);
     }
@@ -82,14 +81,12 @@ pub fn items_gap(store: &Store, alive: &[u32], metric: Metric, seed: u64) -> (f3
     if metric == Metric::L2 {
         let mut di: Vec<f64> =
             its.par_iter().map(|&i| nearest_l2_f64(store, alive, store.row(alive[i] as usize), Some(i))).collect();
-        let g64 = median_f64(&mut di);
-        let g32 = if g64.is_finite() { g64.min(f32::MAX as f64) as f32 } else { f32::INFINITY };
-        return (g32, checks);
+        return (median_f64(&mut di), checks);
     }
     let inv_norm = inv_norms(store, alive);
     let mut di: Vec<f32> =
         its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
-    (median(&mut di), checks)
+    (median(&mut di) as f64, checks)
 }
 
 /// Squared L2 distance in `f64` to the nearest item (skipping position `skip`, and skipping exact
@@ -103,7 +100,7 @@ fn nearest_l2_f64(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) 
         }
         let row = store.row(u as usize);
         let d2_32 = Metric::L2.distance(v, row);
-        let d2 = if d2_32.is_finite() && d2_32 > 0.0 {
+        let d2 = if d2_32.is_finite() && d2_32 >= f32::MIN_POSITIVE {
             d2_32 as f64
         } else {
             v.iter()

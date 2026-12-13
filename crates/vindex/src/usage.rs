@@ -82,6 +82,11 @@ fn bucket(v: f64, first: f64, n: usize) -> usize {
     ((exp as usize) * 4 + sub + 1).min(n - 1)
 }
 
+/// Inclusive quarter-octave bucket bounds for finite `f32` squared-L2 distances (covers down to
+/// `(f32::from_bits(1))^2 = 2^-298` at bin `-1192` and up to `dim * (2 * f32::MAX)^2` with margin).
+pub(crate) const L2_GAP_MIN_BIN: i16 = -1200;
+pub(crate) const L2_GAP_MAX_BIN: i16 = 1200;
+
 /// Quarter-octave integer bucket for arbitrary positive finite `f64` distances (used for scale-free `Metric::L2`
 /// query-gap telemetry without saturating the fixed-range angular histogram). `0.0` maps to `i16::MIN`.
 #[inline]
@@ -100,7 +105,7 @@ pub(crate) fn l2_gap_bucket(v: f64) -> Option<i16> {
     const Q3: u64 = 0x000A_E89F_995A_D3AE;
     let sub = (frac >= Q1) as i32 + (frac >= Q2) as i32 + (frac >= Q3) as i32;
     let bin = exp * 4 + sub;
-    Some(bin.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16)
+    Some(bin.clamp(L2_GAP_MIN_BIN as i32, L2_GAP_MAX_BIN as i32) as i16)
 }
 
 /// Median of a sparse quarter-octave `l2_gap` histogram (log-uniform interpolation within the median bucket).

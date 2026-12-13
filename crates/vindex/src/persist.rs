@@ -483,7 +483,7 @@ struct MonitorOut<'a> {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     l2_gap: &'a std::collections::BTreeMap<i16, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    item_gap_l2: Option<f32>,
+    item_gap_l2: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -495,7 +495,7 @@ struct MonitorIn {
     #[serde(default)]
     l2_gap: std::collections::BTreeMap<i16, u64>,
     #[serde(default)]
-    item_gap_l2: Option<f32>,
+    item_gap_l2: Option<f64>,
 }
 
 /// A spot-checked question without its numbers. Exactly one of `target` and `list` is set.
@@ -618,19 +618,11 @@ fn validate_monitor(m: &MonitorIn) -> Result<()> {
     if m.usage.fixed > m.usage.questions {
         return Err(Error("usage.json: fixed question count exceeds total questions".into()));
     }
-    if m.usage.time.iter().map(|&c| c as u128).sum::<u128>() > u64::MAX as u128
-        || m.usage.gap.iter().map(|&c| c as u128).sum::<u128>() > u64::MAX as u128
-    {
-        return Err(Error("usage.json: histogram total overflows u64".into()));
-    }
-    // Every positive finite f32 squared L2 distance has quarter-octave bucket in -1100..=1100 (plus i16::MIN for 0.0).
+    // Every positive finite f32 squared L2 distance fits in L2_GAP_MIN_BIN..=L2_GAP_MAX_BIN (plus i16::MIN for 0.0).
     for &k in m.l2_gap.keys() {
-        if k != i16::MIN && !(-1100..=1100).contains(&k) {
+        if k != i16::MIN && !(crate::usage::L2_GAP_MIN_BIN..=crate::usage::L2_GAP_MAX_BIN).contains(&k) {
             return Err(Error(format!("usage.json: l2_gap bucket {k} out of valid finite range")));
         }
-    }
-    if m.l2_gap.values().map(|&c| c as u128).sum::<u128>() > u64::MAX as u128 {
-        return Err(Error("usage.json: l2_gap histogram total overflows u64".into()));
     }
     if let Some(g) = m.item_gap_l2 {
         if !g.is_finite() || g < 0.0 {
@@ -771,7 +763,7 @@ impl Index {
             };
             (calib_snap, m.usage.clone(), m.l2_gap.clone(), spot_snap, checked_recs, checked_q)
         };
-        let item_gap_l2 = (self.metric == Metric::L2).then(|| self.cached_item_gap()).flatten();
+        let item_gap_l2 = (self.metric == Metric::L2).then(|| self.cached_item_gap_f64()).flatten();
         let usage_json = serde_json::to_vec_pretty(&MonitorOut {
             usage: &usage_snap,
             spot_checks: &spot_snap,
@@ -812,8 +804,8 @@ impl Index {
             extras.push(("repair", repair_str(self.s.repair).to_string()));
         }
         if self.metric != Metric::L2 {
-            if let Some(g) = self.cached_item_gap() {
-                extras.push(("item_gap", format!("{g:?}")));
+            if let Some(g) = self.cached_item_gap_f64() {
+                extras.push(("item_gap", format!("{:?}", g as f32)));
             }
         }
         if self.generation != self.changes {
@@ -1059,9 +1051,10 @@ impl Index {
                 return Err(Error("extra.u32: total extra links overflow u32".into()));
             }
             if let Some(budget) = opts.max_memory_bytes {
-                let extra_bytes = total.saturating_mul(4);
-                if extra_bytes > budget {
-                    return Err(Error(format!("extra.u32 ({extra_bytes} bytes) exceeds max_memory_bytes ({budget})")));
+                let extra_bytes = total.checked_mul(4).ok_or_else(|| Error("extra.u32 bytes overflow".into()))?;
+                mem_est = mem_est.checked_add(extra_bytes).ok_or_else(|| Error("load memory estimate overflows".into()))?;
+                if mem_est > budget {
+                    return Err(Error(format!("load requires ~{mem_est} bytes (with extra.u32), exceeding max_memory_bytes ({budget})")));
                 }
             }
             let flat: Vec<u32> = OpenFile::open(dir, "extra.u32", total, 4)?.read_vec(total)?;
@@ -1178,7 +1171,7 @@ impl Index {
         let item_gap_meta = if metric != Metric::L2 {
             if let Some((_, v)) = extras.iter().find(|(k, _)| k == "item_gap") {
                 let g: f32 = v.parse().map_err(|_| Error(format!("meta.bin: item_gap {v:?} is not a number")))?;
-                (g > 0.0 && g.is_finite()).then_some((g, generation))
+                (g > 0.0 && g.is_finite()).then_some((g as f64, generation))
             } else {
                 None
             }
@@ -1444,7 +1437,7 @@ mod tests {
         let b = Index::load(&dir, Numbers::Ram).unwrap();
         assert_eq!(a.usage(), b.usage());
         assert_eq!((b.usage().calls, b.usage().questions, b.usage().fixed), (2, 45, 5));
-        assert_eq!(b.cached_item_gap(), Some(gap));
+        assert_eq!(b.cached_item_gap_f64().map(|g| g as f32), Some(gap));
         assert!(b.s.track_usage);
         assert_eq!(b.s.audit_budget, 1e12);
         // the spot checks, margins included (they use the checked questions' spread)
@@ -1479,7 +1472,7 @@ mod tests {
         fs::write(v1_dir.join("meta.bin"), &meta).unwrap();
         let c = Index::load(&v1_dir, Numbers::Ram).unwrap();
         assert_eq!(c.usage(), crate::usage::Usage::default());
-        assert!(c.cached_item_gap().is_none());
+        assert!(c.cached_item_gap_f64().is_none());
         assert_eq!(c.search(&tq[..d * 3], 10, Effort::List(30)).unwrap().ids, a.search(&tq[..d * 3], 10, Effort::List(30)).unwrap().ids);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&v1_dir);
