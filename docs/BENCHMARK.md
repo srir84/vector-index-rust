@@ -66,7 +66,7 @@ Made by `tools/draw_report.py readme`. vindex's numbers come from `validate/resu
 ## Where it is not better
 - **Build time:** slower than the fastest other index on all 13 datasets: 1.4× (Yandex) to 24× (Yi) as long, and 454× on GIST1M, where LoRANN builds in 2 seconds. Trying settings is part of it: on 100,000-item samples, builds took 2.6–7× longer with it. `tune="off"` skips it, at a cost in speed.
 - **Memory:** with everything in memory, 0.92× to 2.13× the fastest other index's memory per item: less on GooAQ and arXiv, about the same as Glass on Yandex, Landmark and NYTimes, and more against RoarGraph (1.5× to 1.56×), Faiss IVF-PQ and LoRANN (1.26× to 1.32×) and ScaNN (1.66× and 2.13×). It can leave the full vectors on SSD, using 0.14× to 1.25× the fastest other index's memory, but then answers 2–23× fewer queries per second.
-- **Unreachable items:** a few items can't be found by any search: 0 to 1,209 per dataset, out of up to 1.45 million (GIST1M has the most).
+- **Unreachable items (v0.1.0 freeze):** at the v0.1.0 benchmark freeze, 0 to 1,209 items per dataset (out of up to 1.45 million; GIST1M had the most) could not be reached from the entry point. Fixed in v0.2.0 via duplicate chaining and post-build BFS connectivity repair (0 unreachable across all 13 datasets).
 - **Scope:** one machine, tested up to 1.45 million items, no filtered search, and benchmarked only on Apple Silicon so far (runtime-dispatched x86_64 AVX-512F/BW/VNNI and AVX2+FMA kernels are implemented, with AVX2+FMA CI-tested and x86_64 server QPS numbers not yet measured).
 
 ## What each piece adds

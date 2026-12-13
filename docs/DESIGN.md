@@ -1,10 +1,10 @@
 # Design
 
-> **Note:** This document is the deep-dive algorithmic design note written incrementally during the original 5-part build. Some current library defaults (`qlinks_refresh_every=0`, `repair="occlude"`, `n_replace=8`, Day-0 `build(X)` + `adapt_queries(Q)`, and x86_64 AVX2+FMA SIMD) evolved afterwards; see [GUIDE.md](GUIDE.md) and [ARCHITECTURE.md](../ARCHITECTURE.md) for current defaults and APIs.
+> **Historical design archive:** This document was written incrementally during the original 5-part research build (`v0.1.0`). Current library defaults and mechanisms (Day-0 `build(X)` + `adapt_queries(Q)`, `qlinks_refresh_every=0`, `repair="occlude"`, `n_replace=8`, Day-0 codec self-check, duplicate rings + BFS repair, atomic snapshots, and x86_64 AVX-512/AVX2 SIMD) evolved afterwards; see [GUIDE.md](GUIDE.md), [HOW-IT-WORKS.md](HOW-IT-WORKS.md), and [ARCHITECTURE.md](../ARCHITECTURE.md) for current behavior.
 
 **In one line:** the algorithmic design behind `vindex`, written so each component can be understood and checked piece by piece.
 
-## 1. Settings (defaults)
+## 1. Original experiment settings (historical)
 - **Links:** R = 32 links per item, 41 slots (1.3 × R) so a list can grow before it is pruned back to R.
 - **Build:** build effort L_build = 200; slack alpha = 1.2; random order seed 7.
 - **Best-score data:** links built on flipped copies (x / |x|²) by straight-line distance.

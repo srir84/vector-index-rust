@@ -9,7 +9,7 @@ Works on macOS (Apple Silicon) and Linux (`x86_64` and `aarch64`), with Python 3
 
 **From PyPI / crates.io (no compiler required for Python):**
 ```sh
-pip install vindex-rs     # imports as `import vindex`
+pip install vindex-rs     # imports as `import vindex` — install `vindex-rs`, NOT the unrelated `vindex` package
 cargo add vindex          # Rust library
 ```
 
@@ -18,11 +18,11 @@ cargo add vindex          # Rust library
 ```sh
 git clone https://github.com/srir84/vector-index-rust.git
 cd vector-index-rust
-uv venv --python 3.13 .venv                          # or: python3 -m venv .venv
-uv pip install --python .venv numpy maturin h5py     # or: .venv/bin/pip install numpy maturin h5py
+uv venv .venv                                        # or: python3 -m venv .venv (Python >= 3.10)
+uv pip install --python .venv numpy maturin          # or: .venv/bin/pip install numpy maturin
 tools/build_py.sh                                    # builds the package into .venv and checks it loads
 ```
-The last line should print `vindex 0.2.0 built and loads`. `h5py` is only for the playground below.
+The last line should print `vindex 0.2.0 built and loads`. To run the playground below, also install `h5py` (`uv pip install --python .venv h5py`).
 
 For 1–7% more speed on your local CPU, `tools/build_py_pgo.sh` builds it guided by a practice run (needs `rustup component add llvm-tools-preview`).
 
@@ -76,11 +76,11 @@ print(idx.diagnostics())                                       # lightweight hea
 - **Answers:** `found` holds ids (`-1` where fewer than `k` live items exist), `dists` their distances (smaller is closer), `checks` the distance evaluations per query. Passing a 1D `(dim,)` query returns `(ids_1d, dists_1d, int_checks)`.
 - **Day-0 vs. calibrated search:** if you search without `list_size` or `target` before calibrating with `train_queries` or `adapt_queries()`, `search()` falls back to `list_size=max(100, k)`. Once calibrated, `target=0.95` is the default.
 - **Threads:** searches from several Python threads run side by side; a mutation waits until running searches finish.
-- **On SSD:** an index loaded with `vectors="ssd"` (alias: `numbers="ssd"`) is read-only — `add`, `delete`, and `update` raise `ValueError`; load with `vectors="ram"` (the default) for mutations.
+- **On SSD:** an index loaded with `vectors="ssd"` (alias: `numbers="ssd"`) is read-only — `add`, `delete`, `update`, `adapt_queries`, and `refresh_query_links` raise `ValueError`; load with `vectors="ram"` (the default) for mutations or online adaptation.
 
 ## It tunes itself to your data
-- **At build (`tune="auto"`, the default):** when `train_queries` is provided (with at least 10,000 items and 800 sample queries), `vindex` benchmarks candidate graph degree (`r`), slack (`alpha`), 8-bit vs 4-bit codes, `rerank`, and popular-node extra links on a sample (a fifth of the data, 20,000–100,000 items) and keeps the fastest at 95% recall@10. `idx.tuning()` shows what it tried. Builds take 2.6–7× longer when trial tuning runs; on Day 0 without `train_queries` (`idx.build(X)`) it skips trials automatically, or pass `tune="off"` to skip trials even with `train_queries`.
-- **In use:** `vindex` tracks usage stats (including `bin_drift` across query difficulty bins) and runs lagged-rate Bernoulli spot checks (up to `audit_budget`, default 2% of search work). `idx.audit()` checks those against exact ground truth, reporting mean recall, `p10` tail recall, and confidence margins; when a target is missed it automatically relearns the effort table. `idx.diagnostics()` returns lightweight hints from cached telemetry (never scans full vectors or builds trial indexes); `idx.suggest()` additionally runs a trial rebuild when enough spot-checked queries accumulate.
+- **At build (`tune="auto"`, the default):** when `train_queries` is provided (with at least 10,000 items and 800 sample queries), `vindex` benchmarks candidate graph degree (`r`) and slack (`alpha`) on a sample (a fifth of the data, 20,000–100,000 items), then benchmarks 8-bit vs 4-bit codes, `rerank` depth, and popular-node extra links on the full index, keeping the fastest at 95% recall@10. `idx.tuning()` shows what it tried. Builds take 2.6–7× longer when trial tuning runs; on Day 0 without `train_queries` (`idx.build(X)`) it skips trials automatically, or pass `tune="off"` to skip trials even with `train_queries`.
+- **In use:** `vindex` tracks usage stats (including `bin_drift` across query difficulty bins) and runs lagged-rate Bernoulli spot checks (up to `audit_budget`, default 2% of search work). `idx.audit()` checks those against exact ground truth, reporting mean recall, `p10` tail recall, and confidence margins; when enough spot-checked queries accumulate and a target is missed beyond its confidence margin, it automatically relearns the effort table. `idx.diagnostics()` returns lightweight hints from cached telemetry (never scans full vectors or builds trial indexes); `idx.suggest()` additionally runs a trial rebuild when enough spot-checked queries accumulate.
 - **A target is aimed at, not promised:** in the playground, Yahoo's target 0.95 found 93.6% of the true top 10. For the benchmark, the index picked each dataset's target on tuning queries, and the test queries then found 94.68% to 96.24%.
 
 ```python
@@ -95,7 +95,7 @@ real = idx.checked_questions()      # the spot-checked queries, for rebuilding o
 
 ## Settings
 Pass any setting as a keyword argument, e.g. `vindex.Index(64, "cos", r=48, rerank=100)`.
-Every setting name, accepted type, and default value is defined in [`crates/vindex/src/index.rs`](../crates/vindex/src/index.rs) (`Settings`), mirrored in [`crates/vindex-py/python/vindex/__init__.pyi`](../crates/vindex-py/python/vindex/__init__.pyi) (enforced by pytest), and inspectable at runtime via `idx.settings()`. See [DESIGN.md](DESIGN.md) for historical algorithmic notes and [ARCHITECTURE.md](../ARCHITECTURE.md) for codebase layout.
+Every setting name, accepted type, and default value is defined in [`crates/vindex/src/index.rs`](../crates/vindex/src/index.rs) (`Settings`), mirrored in [`crates/vindex-py/python/vindex/__init__.pyi`](../crates/vindex-py/python/vindex/__init__.pyi) (enforced by pytest), and inspectable at runtime via `idx.settings()`. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md) for the plain-words-to-ANN glossary, [DESIGN.md](DESIGN.md) for historical algorithmic notes, and [ARCHITECTURE.md](../ARCHITECTURE.md) for codebase layout.
 
 ## Experimental bucket search (`--features research`)
 The IVF-style bucket experiment (`build_buckets()` / `search_buckets()`) and raw validation helpers (`debug_*`) are gated behind Cargo feature `research` and excluded from default Rust and Python builds. To build with them for reproducing historical steps 39–40, pass `--features research` to `cargo` or `maturin`.
@@ -108,15 +108,21 @@ cargo run --release -p vindex --example basic
 ```
 
 ## Checking it
+
+**Fast local verification (no data downloads):**
 ```sh
-cargo test -p vindex --release           # Rust tests on small random data, including recall@10 against exact search
-uv pip install --python .venv pytest    # once, for the Python tests
-.venv/bin/python -I -m pytest tests/     # the Python package
-REUSE_GRID=1 validate/run_all.sh         # each build step's check, against the experiments' recorded results
-validate/run_all.sh 9 10                 # or just some steps
+cargo test -p vindex --release           # Rust unit, adversarial, persistence & doctest suites
+uv pip install --python .venv pytest     # once, for the Python tests
+.venv/bin/python -I -m pytest tests/     # Python package, .pyi parity, README quickstart & smoke tests
 ```
 
 - **CI** (`.github/workflows/ci.yml`) is the authoritative verification matrix (MSRV, rustdoc, clippy, Rust unit/adversarial/persistence suites, examples, Python `pytest`, and wheel smoke test across macOS ARM64, Linux `x86_64`, and Linux `aarch64`).
+
+**Optional historical 57 GB benchmark reproduction:**
+```sh
+REUSE_GRID=1 validate/run_all.sh         # each historical build step's check against recorded results
+validate/run_all.sh 9 10                 # or just selected steps
+```
 
 - **`validate/run_all.sh`** needs [vector-index-experiments](https://github.com/srir84/vector-index-experiments) cloned next to this repository's folder (or its path in `VINDEX_EXPERIMENTS`), with its prepared data (about 57 GB). Without it, the archived results are in `validate/results/`. Note: historical step 2 requires regenerating `validate/fixtures/glove_v0_map.npz` via `validate/export_prototype_map.py`, and scripts using `debug_*` or `build_buckets` require building with `--features research`. `cargo test` and the playground need nothing else. With the data, `run_all.sh` takes about an hour and a half.
   - `REUSE_GRID=1` reuses steps 18 and 21's saved grids: every choice of links, slack and copy size, built at full size and timed. Without it, they are made again, which takes about an hour more.
