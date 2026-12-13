@@ -6,6 +6,8 @@ from numpy.typing import NDArray
 
 __version__: str
 
+def simd_backend() -> str: ...
+
 _Metric = Literal["cos", "cosine", "angular", "ip", "dot", "inner_product", "l2", "euclidean"]
 _StorageMode = Literal["ram", "ssd"]
 _Switch = Literal["auto", "on", "off"]
@@ -16,8 +18,8 @@ _Repair = Literal["occlude", "prune", "append"]
 class Index:
     """Self-tuning embedded vector search index safe to share across Python threads.
 
-    Searches execute concurrently under a shared read lock; mutations (`build`, `add`,
-    `delete`, `update`, `adapt_queries`, `save`) acquire an exclusive write lock.
+    Searches and `save` execute concurrently under a shared read lock; mutations (`build`,
+    `add`, `delete`, `update`, `adapt_queries`, `refresh_query_links`) acquire an exclusive write lock.
     """
 
     def __init__(

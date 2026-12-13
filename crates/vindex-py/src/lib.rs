@@ -220,6 +220,12 @@ mod research {
     }
 }
 
+/// Active runtime SIMD kernel tier for this process (e.g. `"avx512vnni"`, `"avx2+fma"`, `"neon+i8mm+dotprod"`).
+#[pyfunction]
+fn simd_backend() -> &'static str {
+    ::vindex::simd_backend()
+}
+
 #[pymodule]
 #[pyo3(name = "_vindex")]
 fn vindex_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -229,6 +235,7 @@ fn vindex_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(research::debug_codes, m)?)?;
         m.add_function(wrap_pyfunction!(research::debug_search_graph, m)?)?;
     }
+    m.add_function(wrap_pyfunction!(simd_backend, m)?)?;
     m.add_class::<PyIndex>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
@@ -236,13 +243,15 @@ fn vindex_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Embedded vector index safe to share across Python threads.
 ///
-/// Searches run concurrently under a shared read lock; mutations (`build`, `add`, `delete`,
-/// `update`, `adapt_queries`, `save`) take an exclusive write lock. All locks are acquired
-/// only after releasing the GIL so Python and Rust locks cannot deadlock.
+/// Searches and `save()` run concurrently under a shared read lock (with `save_lock`
+/// serializing concurrent saves from the same `Index` handle); mutations (`build`, `add`,
+/// `delete`, `update`, `adapt_queries`, `refresh_query_links`) take an exclusive write lock.
+/// All locks are acquired only after releasing the GIL so Python and Rust locks cannot deadlock.
 #[pyclass(name = "Index", frozen)]
 struct PyIndex {
     dim: usize,
     inner: RwLock<::vindex::Index>,
+    save_lock: Mutex<()>,
     pools: Mutex<HashMap<usize, Arc<ThreadPool>>>,
     /// Build progress handle kept outside the RwLock so it can be polled while `build` runs.
     progress: Arc<::vindex::Progress>,
@@ -334,7 +343,13 @@ fn broken() -> PyErr {
 
 impl PyIndex {
     fn wrap(inner: ::vindex::Index) -> Self {
-        PyIndex { dim: inner.dim(), progress: inner.progress(), inner: RwLock::new(inner), pools: Mutex::new(HashMap::new()) }
+        PyIndex {
+            dim: inner.dim(),
+            progress: inner.progress(),
+            inner: RwLock::new(inner),
+            save_lock: Mutex::new(()),
+            pools: Mutex::new(HashMap::new()),
+        }
     }
 
     fn read(&self) -> PyResult<RwLockReadGuard<'_, ::vindex::Index>> {
@@ -692,9 +707,14 @@ impl PyIndex {
         ))
     }
 
-    /// Save to a folder (created if needed). Acquires write lock so concurrent saves cannot clobber temp files.
+    /// Save to a folder (created if needed) as an atomic snapshot under the shared read lock.
+    /// Acquires `save_lock` before `read()` so concurrent `save()` calls on this handle serialize cleanly
+    /// while read-only searches can proceed concurrently and mutations wait for the snapshot to finish.
     fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
-        py.detach(|| self.write()?.save(&path).map_err(to_py))
+        py.detach(|| {
+            let _sl = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.read()?.save(&path).map_err(to_py)
+        })
     }
 
     /// Load a saved index folder. `vectors="ram"` (default) supports search + mutation; `vectors="ssd"` maps

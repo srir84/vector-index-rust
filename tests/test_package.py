@@ -328,3 +328,46 @@ def test_readme_python_quickstart_runs(tmp_path, monkeypatch):
     assert ns["dists"].shape == (50, 10)
     assert ns["checks"].shape == (50,)
     assert len(ns["ssd"]) == 5_001
+
+
+def test_simd_backend_and_concurrent_saves_with_searches(tmp_path):
+    """Verify simd_backend() reports a valid tier and concurrent save()+search() serialize cleanly."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    known = {
+        "avx512vnni",
+        "avx512bw",
+        "avx512f",
+        "avx2+fma",
+        "avx2",
+        "neon+i8mm+dotprod",
+        "neon+dotprod",
+        "neon",
+        "scalar",
+    }
+    assert vindex.simd_backend() in known
+
+    rng = np.random.default_rng(29)
+    x = rng.standard_normal((300, 16), dtype=np.float32)
+    q = rng.standard_normal((16, 16), dtype=np.float32)
+    idx = vindex.Index(16, metric="cos", tune="off")
+    idx.build(x)
+    folder = tmp_path / "concurrent_save"
+
+    def saver():
+        for _ in range(6):
+            idx.save(folder)
+
+    def searcher(tid):
+        for i in range(20):
+            ids, dists, _ = idx.search(q[(tid + i) % len(q)], k=5, list_size=40)
+            assert ids.shape == (5,) and dists.shape == (5,)
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(saver), ex.submit(saver)]
+        futs.extend(ex.submit(searcher, t) for t in range(4))
+        for f in futs:
+            f.result()
+
+    reloaded = vindex.Index.load(folder, vectors="ram")
+    assert len(reloaded) == 300

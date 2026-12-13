@@ -6,6 +6,88 @@
 
 #![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 
+/// Cached x86_64 SIMD feature mask, optionally clamped (never elevated) via `VINDEX_X86_SIMD`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct X86Caps {
+    pub avx2: bool,
+    pub fma: bool,
+    pub avx512f: bool,
+    pub avx512bw: bool,
+    pub avx512vnni: bool,
+}
+
+#[allow(dead_code)]
+impl X86Caps {
+    /// Clamp hardware capabilities to an optional `VINDEX_X86_SIMD` ceiling (`auto`, `avx512vnni`,
+    /// `avx512bw`, `avx512f`, `avx2`, `scalar`). Never enables a feature the CPU does not advertise.
+    pub(crate) fn clamp(self, mode: Option<&str>) -> Self {
+        match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("scalar" | "none" | "off") => {
+                Self { avx2: false, fma: false, avx512f: false, avx512bw: false, avx512vnni: false }
+            }
+            Some("avx2" | "avx2+fma") => Self { avx512f: false, avx512bw: false, avx512vnni: false, ..self },
+            Some("avx512f") => Self { avx512bw: false, avx512vnni: false, ..self },
+            Some("avx512bw") => Self { avx512vnni: false, ..self },
+            Some("avx512vnni" | "auto") | None | Some(_) => self,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        if self.avx512f && self.avx512bw && self.avx512vnni {
+            "avx512vnni"
+        } else if self.avx512f && self.avx512bw {
+            "avx512bw"
+        } else if self.avx512f && self.fma {
+            "avx512f"
+        } else if self.avx2 && self.fma {
+            "avx2+fma"
+        } else if self.avx2 {
+            "avx2"
+        } else {
+            "scalar"
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn x86_caps() -> X86Caps {
+    static CAPS: std::sync::OnceLock<X86Caps> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let hw = X86Caps {
+            avx2: std::arch::is_x86_feature_detected!("avx2"),
+            fma: std::arch::is_x86_feature_detected!("fma"),
+            avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+            avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
+            avx512vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
+        };
+        hw.clamp(std::env::var("VINDEX_X86_SIMD").ok().as_deref())
+    })
+}
+
+/// Active runtime SIMD kernel tier for this process (respects `VINDEX_X86_SIMD` clamps on x86_64).
+pub fn simd_backend() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_caps().label()
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+            "neon+i8mm+dotprod"
+        } else if std::arch::is_aarch64_feature_detected!("dotprod") {
+            "neon+dotprod"
+        } else {
+            "neon"
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
+    {
+        "scalar"
+    }
+}
+
 /// The closeness formula.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
@@ -95,12 +177,13 @@ pub fn dot_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX-512F and FMA were checked above; all rows have length `n`.
+        let caps = x86_caps();
+        if caps.avx512f && caps.fma {
+            // SAFETY: AVX-512F and FMA were checked above (and never elevated by clamps); all rows have length `n`.
             return unsafe { avx512f_dot_or_l2_n::<N, false>(q, xs, blocks) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
+        if caps.avx2 && caps.fma {
+            // SAFETY: AVX2 and FMA were checked above (and never elevated by clamps); all rows have length `n`.
             return unsafe { avx2_fma_dot_or_l2_n::<N, false>(q, xs, blocks) };
         }
     }
@@ -121,12 +204,13 @@ pub fn l2sq_n<const N: usize>(q: &[f32], xs: [&[f32]; N]) -> [f32; N] {
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX-512F and FMA were checked above; all rows have length `n`.
+        let caps = x86_caps();
+        if caps.avx512f && caps.fma {
+            // SAFETY: AVX-512F and FMA were checked above (and never elevated by clamps); all rows have length `n`.
             return unsafe { avx512f_dot_or_l2_n::<N, true>(q, xs, blocks) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2 and FMA were checked above; all rows have length `n`.
+        if caps.avx2 && caps.fma {
+            // SAFETY: AVX2 and FMA were checked above (and never elevated by clamps); all rows have length `n`.
             return unsafe { avx2_fma_dot_or_l2_n::<N, true>(q, xs, blocks) };
         }
     }
@@ -447,5 +531,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn x86_caps_clamp_never_elevates_and_labels_accurately() {
+        let full = X86Caps { avx2: true, fma: true, avx512f: true, avx512bw: true, avx512vnni: true };
+        assert_eq!(full.clamp(None).label(), "avx512vnni");
+        assert_eq!(full.clamp(Some("auto")).label(), "avx512vnni");
+        assert_eq!(full.clamp(Some("avx512bw")).label(), "avx512bw");
+        assert_eq!(full.clamp(Some("avx512f")).label(), "avx512f");
+        assert_eq!(full.clamp(Some("avx2")).label(), "avx2+fma");
+        assert_eq!(full.clamp(Some("scalar")).label(), "scalar");
+
+        // Clamping a weaker CPU with a higher tier must never elevate absent flags.
+        let avx2_only = X86Caps { avx2: true, fma: true, avx512f: false, avx512bw: false, avx512vnni: false };
+        assert_eq!(avx2_only.clamp(Some("avx512vnni")), avx2_only);
+        assert_eq!(avx2_only.clamp(Some("avx512bw")).label(), "avx2+fma");
+        assert_eq!(avx2_only.clamp(Some("scalar")).label(), "scalar");
+
+        assert!(!simd_backend().is_empty());
     }
 }

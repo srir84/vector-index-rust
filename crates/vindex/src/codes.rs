@@ -553,12 +553,13 @@ pub fn dot_u8_n<const N: usize>(a: &[f32], cs: [&[u8]; N]) -> [f32; N] {
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX-512F and FMA were checked above; every copy has `n` bytes.
+        let caps = crate::metric::x86_caps();
+        if caps.avx512f && caps.fma {
+            // SAFETY: AVX-512F and FMA were checked via `x86_caps()`; every copy has `n` bytes.
             return unsafe { avx512f_dot_u8_n(a, cs, blocks) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2 and FMA were checked above; every copy has `n` bytes.
+        if caps.avx2 && caps.fma {
+            // SAFETY: AVX2 and FMA were checked via `x86_caps()`; every copy has `n` bytes.
             return unsafe { avx2_fma_dot_u8_n(a, cs, blocks) };
         }
     }
@@ -689,19 +690,17 @@ pub fn dot_u8_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     let blocks = n / LANES;
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-        {
-            // SAFETY: AVX-512F + BW + VNNI checked above; every copy has `n` bytes.
+        let caps = crate::metric::x86_caps();
+        if caps.avx512f && caps.avx512bw && caps.avx512vnni {
+            // SAFETY: AVX-512F + BW + VNNI checked via `x86_caps()`; every copy has `n` bytes.
             return unsafe { avx512vnni_dot_u8_i16_n(a, cs) };
         }
-        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
-            // SAFETY: AVX-512F + BW checked above; every copy has `n` bytes.
+        if caps.avx512f && caps.avx512bw {
+            // SAFETY: AVX-512F + BW checked via `x86_caps()`; every copy has `n` bytes.
             return unsafe { avx512bw_dot_u8_i16_n(a, cs) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was checked above; every copy has `n` bytes.
+        if caps.avx2 {
+            // SAFETY: AVX2 was checked via `x86_caps()`; every copy has `n` bytes.
             return unsafe { avx2_dot_u8_i16_n(a, cs, blocks) };
         }
     }
@@ -840,19 +839,17 @@ pub fn dot_u4_i16_n<const N: usize>(a: &[i16], cs: [&[u8]; N]) -> [i32; N] {
     assert!(nb.is_multiple_of(16) && a.len() == nb * 2 && cs.iter().all(|c| c.len() == nb), "4-bit rows come in blocks of 16 bytes");
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-        {
-            // SAFETY: AVX-512F + BW + VNNI checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+        let caps = crate::metric::x86_caps();
+        if caps.avx512f && caps.avx512bw && caps.avx512vnni {
+            // SAFETY: AVX-512F + BW + VNNI checked via `x86_caps()`; every row has `nb` bytes and `a` has `2 * nb` entries.
             return unsafe { avx512vnni_dot_u4_i16_n(a, cs, nb) };
         }
-        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
-            // SAFETY: AVX-512F + BW checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+        if caps.avx512f && caps.avx512bw {
+            // SAFETY: AVX-512F + BW checked via `x86_caps()`; every row has `nb` bytes and `a` has `2 * nb` entries.
             return unsafe { avx512bw_dot_u4_i16_n(a, cs, nb) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was checked above; every row has `nb` bytes and `a` has `2 * nb` entries.
+        if caps.avx2 {
+            // SAFETY: AVX2 was checked via `x86_caps()`; every row has `nb` bytes and `a` has `2 * nb` entries.
             return unsafe { avx2_dot_u4_i16_n(a, cs, nb) };
         }
     }
@@ -995,16 +992,13 @@ pub fn dot_u8_i8_n<const N: usize>(a: &[i8], cs: [&[u8]; N]) -> [i32; N] {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if n <= 65_536
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-        {
-            // SAFETY: AVX-512F + BW + VNNI checked above; `n <= 65_536` guarantees no per-lane i32 overflow.
+        let caps = crate::metric::x86_caps();
+        if n <= 65_536 && caps.avx512f && caps.avx512bw && caps.avx512vnni {
+            // SAFETY: AVX-512F + BW + VNNI checked via `x86_caps()`; `n <= 65_536` guarantees no per-lane i32 overflow.
             return unsafe { avx512vnni_dot_u8_i8_n(a, cs) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was checked at runtime above; every copy has `n` bytes.
+        if caps.avx2 {
+            // SAFETY: AVX2 was checked via `x86_caps()`; every copy has `n` bytes.
             return unsafe { avx2_dot_u8_i8_n(a, cs, blocks) };
         }
     }
@@ -1367,6 +1361,9 @@ mod tests {
                             && std::arch::is_x86_feature_detected!("fma"),
                         "VINDEX_REQUIRE_AVX512 is set, but AVX-512F+BW+VNNI+FMA was not detected"
                     );
+                    if matches!(std::env::var("VINDEX_X86_SIMD").ok().as_deref(), None | Some("auto")) {
+                        assert_eq!(crate::simd_backend(), "avx512vnni");
+                    }
                 }
                 let blocks = n / LANES;
                 let want_f: [f32; 4] = std::array::from_fn(|j| {
