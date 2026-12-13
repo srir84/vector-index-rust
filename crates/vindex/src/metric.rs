@@ -426,6 +426,12 @@ mod tests {
             assert_eq!(l2sq_n(&q, xs).map(f32::to_bits), want_l2);
             #[cfg(target_arch = "x86_64")]
             {
+                if matches!(std::env::var("VINDEX_REQUIRE_AVX512").as_deref(), Ok("1" | "true")) {
+                    assert!(
+                        std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma"),
+                        "VINDEX_REQUIRE_AVX512 is set, but AVX-512F+FMA was not detected"
+                    );
+                }
                 let blocks = n / LANES;
                 if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
                     // SAFETY: avx2 + fma checked above; all slices have length `n`.

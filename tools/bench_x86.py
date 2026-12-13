@@ -234,91 +234,137 @@ def ensure_hdf5(name: str, data_dir: Path) -> Path:
 
 
 def normalize_rows(x: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(x, axis=1, keepdims=True)
-    norms = np.where(norms > 0, norms, 1.0)
-    return np.ascontiguousarray(x / norms, dtype=np.float32)
+    x64 = x.astype(np.float64, copy=False)
+    norms = np.linalg.norm(x64, axis=1, keepdims=True)
+    norms = np.where(norms > 0.0, norms, 1.0)
+    return np.ascontiguousarray(x64 / norms, dtype=np.float32)
 
 
-def exact_topk_distances(x: np.ndarray, q: np.ndarray, metric: str, k: int = 10) -> tuple[np.ndarray, np.ndarray]:
-    """Compute exact top-k (ids, distances) for queries `q` against `x` using chunked BLAS GEMM."""
-    n, nq = len(x), len(q)
+def exact_topk_distances(
+    x: np.ndarray, q: np.ndarray, metric: str, k: int = 10, *, x_chunk: int | None = None, q_chunk: int = 256
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact float64 top-k (ids, distances) for queries `q` against `x` without cancellation drift."""
+    n, d = x.shape
+    nq = len(q)
     k = min(k, n)
-    best_d = np.full((nq, k), np.inf, dtype=np.float32)
-    best_i = np.full((nq, k), -1, dtype=np.int64)
+    if k == 0 or nq == 0:
+        return np.empty((nq, k), dtype=np.int64), np.empty((nq, k), dtype=np.float64)
 
-    x_norm2 = np.sum(x.astype(np.float64) ** 2, axis=1) if metric == "l2" else None
-    q_norm2 = np.sum(q.astype(np.float64) ** 2, axis=1) if metric == "l2" else None
+    out_i = np.full((nq, k), -1, dtype=np.int64)
+    out_d = np.full((nq, k), np.inf, dtype=np.float64)
 
-    chunk = 50_000
-    for start in range(0, n, chunk):
-        end = min(start + chunk, n)
-        xb = x[start:end]
-        dots = q @ xb.T  # (nq, chunk) float32 BLAS GEMM
-        if metric == "cos":
-            d_chunk = (1.0 - dots).astype(np.float32, copy=False)
-        elif metric == "ip":
-            d_chunk = (-dots).astype(np.float32, copy=False)
-        else:
-            d_chunk = np.maximum(
-                q_norm2[:, None] + x_norm2[None, start:end] - 2.0 * dots.astype(np.float64),
-                0.0,
-            ).astype(np.float32)
+    mu = np.mean(x, axis=0, dtype=np.float64) if metric == "l2" else None
+    eps_l2_coeff = 16.0 * max(d, 1) * float(np.finfo(np.float64).eps)
+    # Keep per-chunk float64 item buffers <= ~64 MB even at 3072d.
+    chunk_x = x_chunk if x_chunk is not None else max(512, min(8_192, int(8_000_000 // max(d, 1))))
 
-        ck = min(k, end - start)
-        part = np.argpartition(d_chunk, ck - 1, axis=1)[:, :ck]
-        rows = np.arange(nq)[:, None]
-        pd = d_chunk[rows, part]
-        pi = part.astype(np.int64) + start
+    for qs in range(0, nq, q_chunk):
+        qe = min(qs + q_chunk, nq)
+        b_nq = qe - qs
+        q64 = np.ascontiguousarray(q[qs:qe], dtype=np.float64)
+        qc = (q64 - mu) if metric == "l2" else q64
+        q_norm2 = np.sum(qc * qc, axis=1) if metric == "l2" else None
 
-        comb_d = np.concatenate([best_d, pd], axis=1)
-        comb_i = np.concatenate([best_i, pi], axis=1)
-        keep = np.argpartition(comb_d, k - 1, axis=1)[:, :k]
-        best_d = comb_d[rows, keep]
-        best_i = comb_i[rows, keep]
+        best_d = np.full((b_nq, k), np.inf, dtype=np.float64)
+        best_i = np.full((b_nq, k), -1, dtype=np.int64)
+        rows = np.arange(b_nq)[:, None]
 
-    order = np.argsort(best_d, axis=1)
-    rows = np.arange(nq)[:, None]
-    return best_i[rows, order], best_d[rows, order]
+        for xs in range(0, n, chunk_x):
+            xe = min(xs + chunk_x, n)
+            xb64 = np.ascontiguousarray(x[xs:xe], dtype=np.float64)
+            if metric == "cos":
+                d_chunk = 1.0 - (qc @ xb64.T)
+            elif metric == "ip":
+                d_chunk = -(qc @ xb64.T)
+            else:
+                xbc = xb64 - mu
+                x_norm2 = np.sum(xbc * xbc, axis=1)
+                norm_sum = q_norm2[:, None] + x_norm2[None, :]
+                d_est = np.maximum(norm_sum - 2.0 * (qc @ xbc.T), 0.0)
+                err = eps_l2_coeff * norm_sum
+                ck = min(k, xe - xs)
+                for qi in range(b_nq):
+                    # Upper bound on true k-th distance guarantees zero missed top-k candidates even under
+                    # catastrophic cancellation (e.g., giant outliers shifting `mu`).
+                    hi = d_est[qi] + err[qi]
+                    hi_k = float(np.partition(hi, ck - 1)[ck - 1]) if ck == k else np.inf
+                    thresh = min(float(best_d[qi, k - 1]), hi_k)
+                    cand = np.flatnonzero((d_est[qi] - err[qi]) <= thresh)
+                    if cand.size == 0:
+                        continue
+                    diff = xb64[cand] - q64[qi]
+                    exact_d = np.sum(diff * diff, axis=1)
+                    comb_d = np.concatenate([best_d[qi], exact_d])
+                    comb_i = np.concatenate([best_i[qi], cand.astype(np.int64) + xs])
+                    ord_k = np.argsort(comb_d, kind="stable")[:k]
+                    best_d[qi] = comb_d[ord_k]
+                    best_i[qi] = comb_i[ord_k]
+                continue
+
+            ck = min(k, xe - xs)
+            part = np.argpartition(d_chunk, ck - 1, axis=1)[:, :ck]
+            pd = d_chunk[rows, part]
+            pi = part.astype(np.int64) + xs
+
+            comb_d = np.concatenate([best_d, pd], axis=1)
+            comb_i = np.concatenate([best_i, pi], axis=1)
+            keep = np.argpartition(comb_d, k - 1, axis=1)[:, :k]
+            best_d = comb_d[rows, keep]
+            best_i = comb_i[rows, keep]
+
+        order = np.argsort(best_d, axis=1, kind="stable")
+        out_i[qs:qe] = best_i[rows, order]
+        out_d[qs:qe] = best_d[rows, order]
+
+    return out_i, out_d
 
 
 def exact_query_item_distances(x: np.ndarray, q: np.ndarray, ids: np.ndarray, metric: str) -> np.ndarray:
-    """Compute exact float32 distances for returned `ids` `(nq, k)` against `x` and `q`."""
+    """Compute exact float64 distances for returned `ids` `(nq, k)` against `x` and `q`."""
     nq, k = ids.shape
-    out = np.full((nq, k), np.inf, dtype=np.float32)
+    out = np.full((nq, k), np.inf, dtype=np.float64)
     valid = (ids >= 0) & (ids < len(x))
     for i in range(nq):
         m = valid[i]
         if not np.any(m):
             continue
-        rows = x[ids[i, m]]
-        qi = q[i]
+        rows = x[ids[i, m]].astype(np.float64)
+        qi = q[i].astype(np.float64)
         if metric == "cos":
             out[i, m] = 1.0 - rows @ qi
         elif metric == "ip":
             out[i, m] = -(rows @ qi)
         else:
-            diff = rows.astype(np.float64) - qi.astype(np.float64)
-            out[i, m] = np.sum(diff * diff, axis=1).astype(np.float32)
+            diff = rows - qi
+            out[i, m] = np.sum(diff * diff, axis=1)
     return out
 
 
 def recall_at_k(
     x: np.ndarray, q: np.ndarray, got_ids: np.ndarray, truth_dists: np.ndarray, metric: str, k: int = 10
 ) -> float:
-    """Tie-safe recall@k: counts returned items within 4 float32 ULPs of the k-th exact distance."""
-    got_d = exact_query_item_distances(x, q, got_ids[:, :k], metric)
-    cut = truth_dists[:, k - 1].astype(np.float32)
-    eps = 4.0 * np.spacing(np.maximum(np.abs(cut), np.float32(1.0)))
+    """Tie-safe recall@k: counts returned items within 4 float32 ULPs (scale-relative) of the exact float64 k-th distance."""
+    nq = len(q)
+    k_eff = min(k, got_ids.shape[1], truth_dists.shape[1])
+    if nq == 0 or k_eff == 0:
+        return 1.0
+    got_d = exact_query_item_distances(x, q, got_ids[:, :k_eff], metric)
+    cut = truth_dists[:, k_eff - 1].astype(np.float64)
+    f32_eps = float(np.finfo(np.float32).eps)
+    # Cosine distance `1.0 - dot` subtracts from 1.0, so near-zero ties carry float32 unit-scale rounding;
+    # L2 and IP use pure relative scale in float64 (no arbitrary floor and no float32 overflow on huge L2).
+    scale = np.maximum(np.abs(cut), 1.0) if metric == "cos" else np.abs(cut)
+    eps = 4.0 * f32_eps * scale
     # Also ensure distinct valid IDs per row (no duplicate credit)
     hits = 0
-    for i in range(len(q)):
+    for i in range(nq):
         seen: set[int] = set()
-        for j in range(k):
+        for j in range(k_eff):
             idx = int(got_ids[i, j])
             if idx >= 0 and idx not in seen and got_d[i, j] <= cut[i] + eps[i]:
                 seen.add(idx)
                 hits += 1
-    return hits / (len(q) * k)
+    return hits / (nq * k_eff)
 
 
 def load_dataset(
@@ -382,7 +428,10 @@ def load_dataset(
     log(f"{name}: computing exact top-10 ground truth on {len(x):,} x {x.shape[1]} ({metric})...")
     t0 = time.perf_counter()
     truth_ids, truth_dists = exact_topk_distances(x, q_test, metric, k=10)
-    log(f"{name}: ground truth ready in {time.perf_counter() - t0:.2f}s")
+    self_rec = recall_at_k(x, q_test, truth_ids, truth_dists, metric, k=10)
+    if self_rec < 1.0:
+        raise RuntimeError(f"{name}: ground-truth oracle self-recall failed ({self_rec:.6f} < 1.0)")
+    log(f"{name}: ground truth ready in {time.perf_counter() - t0:.2f}s (oracle self-recall=1.0000)")
     return {
         "name": name,
         "label": spec["label"],

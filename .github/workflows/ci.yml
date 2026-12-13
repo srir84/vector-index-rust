@@ -1,5 +1,6 @@
-# Build, lint, doc-check, and test on macOS (Apple Silicon: NEON + runtime dotprod/i8mm),
-# Linux x86_64 (runtime AVX2 + FMA), Linux ARM64 (Graviton/aarch64), and MSRV 1.89.
+# Build, lint, doc-check, package, SIMD-emulate (Intel SDE AVX-512F/BW/VNNI), sanitize (ASan + TSan),
+# and test on macOS (Apple Silicon: NEON + runtime dotprod/i8mm), Linux x86_64 (runtime AVX2+FMA
+# + Intel SDE AVX-512F/BW/VNNI), Linux ARM64 (Graviton/aarch64), and MSRV 1.89.
 name: CI
 
 on:
@@ -43,6 +44,9 @@ jobs:
         run: |
           cargo test --locked --release -p vindex
           cargo test --locked --release -p vindex --all-features
+      - name: Verify crates.io package
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo package --locked -p vindex
       - name: Examples
         run: cargo run --locked --release -p vindex --example basic
       - uses: astral-sh/setup-uv@v6
@@ -55,3 +59,87 @@ jobs:
         run: |
           .venv/bin/python -I -m pytest tests/ -v
           .venv/bin/python -I tools/smoke_test_wheel.py
+
+  avx512-sde:
+    name: AVX-512F/BW/VNNI live execution (Intel SDE)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Intel SDE
+        id: sde-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/sde
+          key: intel-sde-10.13.1-2026-07-28-lin
+      - name: Install Intel SDE (Sapphire Rapids AVX-512F/BW/VNNI)
+        if: steps.sde-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fSL --proto '=https' --proto-redir '=https' \
+            "https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz" \
+            -o /tmp/sde.tar.xz
+          sudo mkdir -p /opt/sde
+          sudo tar -xf /tmp/sde.tar.xz --strip-components=1 -C /opt/sde
+          rm -f /tmp/sde.tar.xz
+      - name: Execute AVX-512F/BW/VNNI SIMD and search tests under Intel SDE
+        env:
+          VINDEX_REQUIRE_AVX512: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "/opt/sde/sde64 -spr --"
+        run: |
+          set -euo pipefail
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+          run_checked() {
+            out=$("$@" 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq 'test result: ok\. [1-9][0-9]* passed' || {
+              echo "ERROR: filter matched 0 tests for: $*" >&2
+              exit 1
+            }
+          }
+          run_checked cargo test --locked --release --target x86_64-unknown-linux-gnu -p vindex --lib -- codes::tests:: metric::tests:: score::tests::
+          run_checked cargo test --locked --release --target x86_64-unknown-linux-gnu -p vindex --test adversarial -- day0_messy_mixed_scale
+
+  sanitizers:
+    name: Sanitizers (ASan + TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-01
+          components: rust-src
+      - name: AddressSanitizer (memory safety & SIMD bounds)
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+          # Rayon keeps global worker threads alive until process exit, causing LSan false positives.
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          run_checked() {
+            out=$("$@" 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq 'test result: ok\. [1-9][0-9]* passed' || {
+              echo "ERROR: filter matched 0 tests for: $*" >&2
+              exit 1
+            }
+          }
+          run_checked cargo test --release -Zbuild-std --target x86_64-unknown-linux-gnu -p vindex --lib -- codes::tests:: metric::tests:: score::tests:: search::tests:: layout::tests:: persist::tests:: changes::tests::
+          run_checked cargo test --release -Zbuild-std --target x86_64-unknown-linux-gnu -p vindex --test adversarial
+      - name: ThreadSanitizer (concurrency & race freedom)
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "setarch x86_64 -R"
+        run: |
+          set -euo pipefail
+          run_checked() {
+            out=$("$@" 2>&1) || { printf '%s\n' "$out"; exit 1; }
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -Eq 'test result: ok\. [1-9][0-9]* passed' || {
+              echo "ERROR: filter matched 0 tests for: $*" >&2
+              exit 1
+            }
+          }
+          run_checked cargo test --release -Zbuild-std --target x86_64-unknown-linux-gnu -p vindex --lib -- index::tests::finds_the_true_top_10 index::tests::progress_counts_every_linked_item
+          run_checked cargo test --release -Zbuild-std --target x86_64-unknown-linux-gnu -p vindex --test persist_gauntlet -- concurrent_search_audit_relearn_save_and_ssd_reader_isolation
