@@ -226,7 +226,7 @@ impl<'a> Ctx<'a> {
         let mut idx = Index::new(self.dim, self.metric, s.clone()).ok()?;
         self.progress.phase(format!("trial {}: {} links per item, slack {}", self.trials.len() + 1, s.r, s.alpha));
         idx.progress = self.progress.clone();
-        idx.build(self.xs, &self.ids, Some(self.build_q)).ok()?;
+        idx.build_trial(self.xs, &self.ids, Some(self.build_q)).ok()?;
         self.progress.step("timing the trial", 0);
         let td = self.tenth.get_or_insert_with(|| idx.tenth_distances(&self.scaled));
         let plan = plan(&idx, self.timing_q, td, self.base.tune_target);

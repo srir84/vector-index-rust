@@ -440,8 +440,9 @@ impl BeamHeaps {
 }
 
 /// Run the same walk with ordered heaps; when `CHECK_ALIVE` is true, dead tombstones are filtered
-/// out before scoring (matching `walk_with::<S, true>` bit-for-bit). When a distance is NaN, the
-/// caller restarts with the sorted list to preserve its comparison semantics.
+/// out before scoring (matching `walk_with::<S, true>` bit-for-bit). `grow` receives the stage-1
+/// cutoff distance and returns `(next_limit, eff_reads)`. When a distance is NaN, the caller
+/// restarts with the sorted list to preserve its comparison semantics.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn heap_walk_with<S: Score, const CHECK_ALIVE: bool>(
     g: &Graph,
@@ -450,9 +451,8 @@ pub(crate) fn heap_walk_with<S: Score, const CHECK_ALIVE: bool>(
     sc: &mut S,
     list: &mut SortedList,
     first: usize,
-    reads: usize,
     record_stage1: bool,
-    grow: impl FnOnce(f32) -> usize,
+    grow: impl FnOnce(f32) -> (usize, usize),
 ) -> Option<u64> {
     let mut heaps = std::mem::take(&mut list.heaps);
     heaps.record_cap = list.cap;
@@ -490,23 +490,23 @@ pub(crate) fn heap_walk_with<S: Score, const CHECK_ALIVE: bool>(
         } else {
             *heaps.kept.peek().unwrap()
         };
-        let next = grow(heaps.items[payload_index(kth)].d);
+        let (next, eff_reads) = grow(heaps.items[payload_index(kth)].d);
         if next > first {
             debug_assert!(record_stage1, "stage growth requires stage-1 candidate recording");
             heaps.activate(next);
-            checks += if reads > next {
+            checks += if eff_reads > next {
                 heaps.advance::<S, true, CHECK_ALIVE>(g, visited, sc, next)?
             } else {
                 heaps.advance::<S, false, CHECK_ALIVE>(g, visited, sc, next)?
             };
         }
-        if reads <= next || !record_stage1 {
+        if eff_reads <= next || !record_stage1 {
             heaps.candidates.clear();
             heaps.candidates.extend(heaps.kept.iter().copied());
         }
-        if heaps.candidates.len() > reads {
-            heaps.candidates.select_nth_unstable(reads);
-            heaps.candidates.truncate(reads);
+        if heaps.candidates.len() > eff_reads {
+            heaps.candidates.select_nth_unstable(eff_reads);
+            heaps.candidates.truncate(eff_reads);
         }
         heaps.candidates.sort_unstable();
         list.size = heaps.candidates.len();
@@ -652,7 +652,7 @@ mod tests {
         let mut b = Scratch::default();
         b.list.reset(64);
         b.visited.begin(n);
-        let c_heap = heap_walk_with::<_, false>(&g, 0, &mut b.visited, &mut score, &mut b.list, limit, 10, true, |_| limit)
+        let c_heap = heap_walk_with::<_, false>(&g, 0, &mut b.visited, &mut score, &mut b.list, limit, true, |_| (limit, 10))
             .expect("finite flat walk");
         assert_eq!(c_heap, c_sorted);
         assert!(c_heap <= bound, "heap flat walk did {c_heap} checks > bound {bound}");
@@ -706,14 +706,14 @@ mod tests {
                     b.visited.begin(n);
                     let record_stage1 = next > first || reads > first;
                     let checks = if with_tombstones {
-                        heap_walk_with::<_, true>(&g, 0, &mut b.visited, &mut score, &mut b.list, first, reads, record_stage1, |d| {
+                        heap_walk_with::<_, true>(&g, 0, &mut b.visited, &mut score, &mut b.list, first, record_stage1, |d| {
                             if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
-                            next
+                            (next, reads)
                         })
                     } else {
-                        heap_walk_with::<_, false>(&g, 0, &mut b.visited, &mut score, &mut b.list, first, reads, record_stage1, |d| {
+                        heap_walk_with::<_, false>(&g, 0, &mut b.visited, &mut score, &mut b.list, first, record_stage1, |d| {
                             if first == 11 { assert_eq!(d.to_bits(), tenth.to_bits()); }
-                            next
+                            (next, reads)
                         })
                     };
                     assert_eq!(checks, Some(expected));

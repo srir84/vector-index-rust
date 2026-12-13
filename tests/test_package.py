@@ -451,3 +451,44 @@ def test_batch_mutations_and_compact(tmp_path):
     empty_folder = tmp_path / "compacted_empty"
     idx.save(empty_folder)
     assert len(vindex.Index.load(empty_folder, vectors="ram")) == 0
+
+
+def test_k_aware_effort_and_high_recall_rerank(tmp_path):
+    """Verify k-aware effort tables (k=1..100), k>100 target rejection + default fallback, and effort_k.bin save/load."""
+    rng = np.random.default_rng(83)
+    x = rng.standard_normal((600, 24), dtype=np.float32)
+    tq = rng.standard_normal((160, 24), dtype=np.float32)
+    q = rng.standard_normal((32, 24), dtype=np.float32)
+
+    idx = vindex.Index(24, metric="cos", r=20, l_build=48, code_bits=4, question_bits=16, rerank=15, tune="off", effort_questions=160)
+    idx.build(x, train_queries=tq)
+
+    assert vindex.MAX_CALIBRATED_K == 100
+    t1, cuts1 = idx.effort_table(0.95, k=1)
+    t10, cuts10 = idx.effort_table(0.95)
+    t100, cuts100 = idx.effort_table(0.95, k=100)
+    assert len(t1) == len(t10) == len(t100) == 8
+    assert cuts1 == cuts10 == cuts100
+    assert all(b >= 100 for b in t100)
+
+    # Explicit target= for k > 100 raises ValueError; default search(q, k=101) falls back cleanly to fixed list_size.
+    with pytest.raises(ValueError, match="k <= 100"):
+        idx.search(q[:4], k=101, target=0.95)
+    with pytest.raises(ValueError, match="k <= 100"):
+        idx.effort_table(0.95, k=101)
+    ids101, _, _ = idx.search(q[:4], k=101)
+    assert ids101.shape == (4, 101)
+    assert (ids101 >= 0).all()
+
+    # High recall target=0.99 works cleanly even with 4-bit codes + small rerank=15, and k=100 search works.
+    ids99, _, _ = idx.search(q, k=10, target=0.99)
+    assert ids99.shape == (32, 10)
+    ids100, _, _ = idx.search(q, k=100, target=0.95)
+    assert ids100.shape == (32, 100)
+
+    # Multi-k calibration persists across save/load.
+    folder = tmp_path / "k_aware"
+    idx.save(folder)
+    loaded = vindex.Index.load(folder, vectors="ram")
+    assert loaded.effort_table(0.95, k=1) == (t1, cuts1)
+    assert loaded.effort_table(0.95, k=100) == (t100, cuts100)

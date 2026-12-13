@@ -110,6 +110,7 @@ pub(crate) mod usage;
 
 pub use audit::{Checked, Estimate};
 pub use changes::CompactReport;
+pub use effort::MAX_CALIBRATED_K;
 pub use index::{
     AdaptReport, BuildSpaceKind, Effort, Error, Index, Memory, Repair, Result, SearchOut, Settings,
     SpotReport, Stats, Switch, Tune,

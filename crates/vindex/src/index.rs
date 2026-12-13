@@ -8,7 +8,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::build::{back_links, out_links_batch};
-use crate::effort::{self, Learned, L1};
+use crate::effort::{self, KTable, Learned, L1, MAX_CALIBRATED_K};
 use crate::graph::Graph;
 use crate::metric::{dot, normalize, Metric};
 use crate::prune::BuildSpace;
@@ -638,13 +638,26 @@ impl Index {
         self.calibrated().is_some()
     }
 
-    /// Read-only list sizes and cut points for a target recall, if a learned effort table exists.
+    /// Read-only list sizes and cut points for a target recall at `k = 10`, if a learned effort table exists.
     pub fn effort_table(&self, target: f64) -> Result<(Vec<usize>, Vec<f32>)> {
+        self.effort_table_for_k(target, 10)
+    }
+
+    /// Read-only list sizes and cut points for a target recall at `k` (`1..=100`), if a learned effort table exists.
+    pub fn effort_table_for_k(&self, target: f64, k: usize) -> Result<(Vec<usize>, Vec<f32>)> {
         if !target.is_finite() || !(0.0..=1.0).contains(&target) {
             return err("target must be a finite number between 0 and 1");
         }
+        if k == 0 {
+            return err("k must be at least 1");
+        }
+        if k > MAX_CALIBRATED_K {
+            return err(format!(
+                "learned effort targets are calibrated for k <= {MAX_CALIBRATED_K}; pass list_size / Effort::List for k={k}"
+            ));
+        }
         match self.calibrated() {
-            Some(c) => Ok((c.table.table(target), c.table.cuts.clone())),
+            Some(c) => Ok((c.table.table_for_k(target, k), c.table.cuts.clone())),
             None => err("this index has no calibrated effort table; call adapt_queries(queries) or pass train_queries at build"),
         }
     }
@@ -697,7 +710,12 @@ impl Index {
     /// Build from `x` (`n` rows of `dim`) with ids `ids`. `train_q` is optional: when omitted, builds a clean
     /// graph without a calibrated effort table (ready for fixed-`list_size` search or later [`Index::adapt_queries`]).
     pub fn build(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>) -> Result<()> {
-        self.build_in_order(x, ids, train_q, None)
+        self.build_inner(x, ids, train_q, None, true)
+    }
+
+    /// Lightweight `k = 10`-only build used inside `tune::search` trial indexes (skips `k = 100` calibration).
+    pub(crate) fn build_trial(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>) -> Result<()> {
+        self.build_inner(x, ids, train_q, None, false)
     }
 
     /// Build from `x` (`n` rows of `dim`) using sequential ids `0..n`.
@@ -711,6 +729,10 @@ impl Index {
 
     /// `build`, with an explicit insertion order (row indices, start item first).
     pub fn build_in_order(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>, order: Option<&[u32]>) -> Result<()> {
+        self.build_inner(x, ids, train_q, order, true)
+    }
+
+    fn build_inner(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>, order: Option<&[u32]>, multi_k: bool) -> Result<()> {
         let d = self.dim;
         if !x.len().is_multiple_of(d) || x.len() / d != ids.len() {
             return err(format!("x has {} numbers, which is not {} rows of {d}", x.len(), ids.len()));
@@ -852,12 +874,22 @@ impl Index {
             codec_repaired,
         });
         let mut effort_truth = None;
-        if self.s.learned_effort {
+        if self.s.learned_effort && self.s.effort_questions > 0 {
             if let Some(eq) = effort_q.filter(|q| !q.is_empty()) {
                 self.progress.step("learning the effort table", 0);
-                let (qs, tenth) = self.scaled_with_tenth(eq);
-                self.set_learned(Some(self.learn_from(&qs, &tenth)));
-                effort_truth = Some((qs, tenth));
+                if multi_k {
+                    let (qs, d1, d10, d100) = self.scaled_with_thresholds(eq);
+                    if timing_q.is_some() {
+                        // Fast k=10 table during post-build tuning; extra k∈{1,100} tables attached once tuning picks winners.
+                        self.set_learned(Some(self.learn_from(&qs, &d10)));
+                    } else {
+                        self.set_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
+                    }
+                    effort_truth = Some((qs, d1, d10, d100));
+                } else {
+                    let (qs, d10) = self.scaled_with_tenth(eq);
+                    self.set_learned(Some(self.learn_from(&qs, &d10)));
+                }
             }
         }
         if self.s.renumber {
@@ -865,7 +897,7 @@ impl Index {
             self.renumber();
         }
         // Post-build full-size tuning (popular links, copy size, rerank) using a single shared ground-truth scan.
-        if let (Some((qs, tenth)), Some(timing)) = (effort_truth, timing_q) {
+        if let (Some((qs, d1, d10, d100)), Some(timing)) = (effort_truth, timing_q) {
             let mut scaled = timing.to_vec();
             if self.metric == Metric::Cos {
                 scaled.chunks_mut(d).for_each(normalize);
@@ -873,15 +905,21 @@ impl Index {
             let timing_tenth = self.tenth_distances(&scaled);
             if self.graph.has_extra() && self.s.popular_links == Switch::Auto {
                 self.progress.step("timing extra links for popular items", 0);
-                self.choose_popular_links(&qs, &tenth, timing, &timing_tenth);
+                self.choose_popular_links(&qs, &d10, timing, &timing_tenth);
             }
             if codec_fallback.is_none() && self.s.code_bits == 8 && self.s.question_bits == 16 {
                 self.progress.step("timing 8-bit against 4-bit copies", 0);
-                self.choose_copy_size(&qs, &tenth, timing, &timing_tenth);
+                self.choose_copy_size(&qs, &d10, timing, &timing_tenth);
             }
             if codec_fallback.is_none() && self.codes.is_some() {
                 self.progress.step("timing the re-check count", 0);
-                self.choose_rerank(&qs, &tenth, timing, &timing_tenth);
+                self.choose_rerank(&qs, &d10, timing, &timing_tenth);
+            }
+            // Attach k∈{1,100} tables onto the winning k=10 table (avoids re-running k=10 calibration).
+            if let Some(c) = self.calibrated() {
+                self.progress.step("calibrating k-aware effort tables", 0);
+                let upgraded = self.attach_extra_k_tables(c.table.clone(), &qs, &d1, &d100);
+                self.set_learned(Some(upgraded));
             }
         }
         Ok(())
@@ -897,6 +935,18 @@ impl Index {
         }
         let tenth = self.tenth_distances(&qs);
         (qs, tenth)
+    }
+
+    /// The first `effort_questions` rows, scaled as searches scale them, with their true 1st, 10th, and 100th distances.
+    fn scaled_with_thresholds(&self, train_q: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let d = self.dim;
+        let nq = (train_q.len() / d).min(self.s.effort_questions);
+        let mut qs = train_q[..nq * d].to_vec();
+        if self.metric == Metric::Cos {
+            qs.chunks_mut(d).for_each(normalize);
+        }
+        let (d1, d10, d100) = self.topk_thresholds(&qs);
+        (qs, d1, d10, d100)
     }
 
     /// Popular items' extra links, kept or dropped on the real index (DESIGN.md section 22): timed at the tuning
@@ -1159,10 +1209,10 @@ impl Index {
         }
         let mut effort_used = 0usize;
         if self.s.learned_effort && !effort_q.is_empty() && self.s.effort_questions > 0 {
-            let (qs, tenth) = self.scaled_with_tenth(effort_q);
-            effort_used = tenth.len();
+            let (qs, d1, d10, d100) = self.scaled_with_thresholds(effort_q);
+            effort_used = d10.len();
             if effort_used > 0 {
-                self.publish_learned(Some(self.learn_from(&qs, &tenth)));
+                self.publish_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
             }
         }
         Ok(AdaptReport {
@@ -1251,6 +1301,38 @@ impl Index {
         Memory { items: n, links, numbers, other, total: links + numbers + other, full_numbers_on_ssd: ssd }
     }
 
+    /// True 1st, 10th, and 100th distances among the alive items for each already-scaled question,
+    /// computed in one shared pass over the items.
+    pub(crate) fn topk_thresholds(&self, qs: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let d = self.dim;
+        let nq = qs.len() / d;
+        let alive: Vec<u32> = (0..self.n_used as u32).filter(|&u| self.graph.is_alive(u as usize)).collect();
+        if alive.is_empty() {
+            return (vec![f32::INFINITY; nq], vec![f32::INFINITY; nq], vec![f32::INFINITY; nq]);
+        }
+        let rows: Vec<(f32, f32, f32)> = qs
+            .par_chunks(d)
+            .map_init(Vec::<f32>::new, |all, q| {
+                all.clear();
+                all.extend(alive.iter().map(|&u| self.metric.distance(q, self.store.row(u as usize))));
+                let len = all.len();
+                let k100 = 99.min(len - 1);
+                let d100 = *all.select_nth_unstable_by(k100, |a, b| a.total_cmp(b)).1;
+                let k10 = 9.min(len - 1);
+                let d10 = *all[..=k100].select_nth_unstable_by(k10, |a, b| a.total_cmp(b)).1;
+                let d1 = all[..=k10].iter().copied().min_by(|a, b| a.total_cmp(b)).unwrap_or(d10);
+                (d1, d10, d100)
+            })
+            .collect();
+        let (mut d1, mut d10, mut d100) = (Vec::with_capacity(nq), Vec::with_capacity(nq), Vec::with_capacity(nq));
+        for (a, b, c) in rows {
+            d1.push(a);
+            d10.push(b);
+            d100.push(c);
+        }
+        (d1, d10, d100)
+    }
+
     /// The training questions' true 10th distance among the alive items, found by checking every item.
     pub(crate) fn tenth_distances(&self, qs: &[f32]) -> Vec<f32> {
         let d = self.dim;
@@ -1301,14 +1383,14 @@ impl Index {
         if self.metric == Metric::Cos {
             qs.chunks_mut(d).for_each(normalize);
         }
-        let tenth = self.tenth_distances(&qs);
-        self.publish_learned(Some(self.learn_from(&qs, &tenth)));
+        let (d1, d10, d100) = self.topk_thresholds(&qs);
+        self.publish_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
         Ok(())
     }
 
-    /// Learn the effort table again from the spot-checked questions (DESIGN.md section 15). Recomputes true 10th
-    /// distances if any checked question predates the current mutation generation so stale ground truth never
-    /// corrupts calibration. Needs `RELEARN_MIN` of them; returns how many were used.
+    /// Learn the effort table again from the spot-checked questions (DESIGN.md section 15). Recomputes true
+    /// `k ∈ {1, 10, 100}` thresholds on the current live items so stale ground truth never corrupts calibration.
+    /// Needs `RELEARN_MIN` of them; returns how many were used.
     pub fn relearn_effort(&self) -> Option<usize> {
         self.calibrated()?;
         if self.slot_of.is_empty() {
@@ -1319,20 +1401,33 @@ impl Index {
             return None;
         }
         let qs: Vec<f32> = checked.iter().flat_map(|c| c.q.iter().copied()).collect();
-        let any_stale = checked.iter().any(|c| c.generation != self.generation);
-        let tenth: Vec<f32> = if any_stale {
-            self.tenth_distances(&qs)
-        } else {
-            checked.iter().map(|c| c.tenth).collect()
-        };
-        self.publish_learned(Some(self.learn_from(&qs, &tenth)));
+        let (d1, d10, d100) = self.topk_thresholds(&qs);
+        self.publish_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
         Some(checked.len())
     }
 
-    /// The table from already-scaled questions and their true 10th distances: cut points from the first stage's
-    /// hardness, then correct answers and checks per group at each list size (DESIGN.md section 5).
+    /// Whether beam width `l` has exhausted both graph traversal and exact reranking for `k` on `n_live` items.
+    fn beam_exhausted(&self, k: usize, l: usize, n_live: usize) -> bool {
+        if l < n_live {
+            return false;
+        }
+        match &self.codes {
+            None => true,
+            Some(_) if self.s.rerank <= 1 => true,
+            Some(_) => effective_rerank(self.s.rerank, k, l) >= n_live,
+        }
+    }
+
+    /// Whether `k = 1` and `k = 10` share the exact same graph walk and rerank pool for every `l`.
+    #[inline]
+    fn k1_shares_k10_runs(&self) -> bool {
+        self.codes.is_none() || self.s.rerank >= 10
+    }
+
+    /// Fast `k = 10` table from already-scaled questions and their true 10th distances (used inside build-time tuning trials).
     fn learn_from(&self, qs: &[f32], tenth: &[f32]) -> Learned {
         let nq = tenth.len();
+        let n_live = self.slot_of.len();
         // first stage alone: each question's hardness z
         let z: Vec<f32> = self.run_learned(qs, &[], &[L1]).into_iter().map(|r| r.2).collect();
         let mut sorted = z.clone();
@@ -1351,22 +1446,145 @@ impl Index {
             levels.push(l);
             correct.push(c);
             checks.push(runs.iter().map(|r| r.1).collect::<Vec<u64>>());
-            if mean >= effort::ENOUGH {
+            if mean >= effort::ENOUGH || self.beam_exhausted(10, l, n_live) {
                 break;
             }
         }
         Learned::from_runs(cuts, &bins, levels, &correct, &checks)
     }
 
-    /// Run learned-effort searches for already-scaled questions; per question: (found distances, checks, z).
-    fn run_learned(&self, qs: &[f32], cuts: &[f32], table: &[usize]) -> Vec<(Vec<f32>, u64, f32)> {
+    /// Calibrate a `KTable` for a specific anchor `k` (e.g. `k = 1` when `rerank < 10`, or `k = 100` on `<= 500` queries).
+    fn learn_k_table(&self, qs: &[f32], bins: &[usize], thresh: &[f32], k_eff: usize, plateau_stop: bool) -> KTable {
+        let nq = thresh.len();
+        let n_live = self.slot_of.len();
+        let start_l = k_eff.max(L1);
+        let mut grid: Vec<usize> = effort::L_GRID.iter().copied().filter(|&l| l >= start_l).collect();
+        if grid.first().copied() != Some(start_l) {
+            grid.insert(0, start_l);
+        }
+        let (mut levels, mut corr_all, mut chk_all) = (Vec::new(), Vec::new(), Vec::new());
+        let mut prev_mean = -1.0f64;
+        let mut prev_eff_rr = 0usize;
+        for l in grid {
+            let runs = self.run_learned_k(qs, k_eff, &[], &[l]);
+            let corr: Vec<u32> = if k_eff == 1 {
+                runs.iter()
+                    .zip(thresh)
+                    .map(|(r, &t)| usize::from(r.0.first().is_some_and(|&dd| effort::within_tie(self.metric, dd, t))) as u32)
+                    .collect()
+            } else {
+                runs.iter()
+                    .zip(thresh)
+                    .map(|(r, &t)| r.0.iter().filter(|&&dd| effort::within_tie(self.metric, dd, t)).count().min(k_eff) as u32)
+                    .collect()
+            };
+            let mean = corr.iter().map(|&v| v as f64).sum::<f64>() / (k_eff as f64 * nq.max(1) as f64);
+            let eff_rr = effective_rerank(self.s.rerank, k_eff, l);
+            levels.push(l);
+            corr_all.push(corr);
+            chk_all.push(runs.iter().map(|r| r.1).collect::<Vec<u64>>());
+            let rerank_progressed = self.codes.is_none() || self.s.rerank <= 1 || eff_rr > prev_eff_rr;
+            let plateaued = plateau_stop && l >= 600 && prev_mean >= 0.0 && rerank_progressed && (mean - prev_mean) < 5e-4;
+            if mean >= effort::ENOUGH || self.beam_exhausted(k_eff, l, n_live) || plateaued {
+                break;
+            }
+            prev_mean = mean;
+            prev_eff_rr = eff_rr;
+        }
+        KTable::from_runs(k_eff, bins, levels, &corr_all, &chk_all)
+    }
+
+    /// Attach `k = 1` and `k = 100` calibration grids onto an existing `k = 10` `Learned` table without re-running `k = 10`.
+    fn attach_extra_k_tables(&self, mut base: Learned, qs: &[f32], d1: &[f32], d100: &[f32]) -> Learned {
         let d = self.dim;
-        let lmax = table.iter().copied().max().unwrap_or(L1).max(L1);
+        let nq = d1.len();
+        let n_live = self.slot_of.len();
+        if nq == 0 || n_live == 0 {
+            return base;
+        }
+        let z: Vec<f32> = self.run_learned(qs, &[], &[L1]).into_iter().map(|r| r.2).collect();
+        let bins: Vec<usize> = z.iter().map(|&v| effort::bin_of(&base.cuts, v)).collect();
+        if base.k1.is_none() {
+            base.k1 = Some(self.learn_k_table(qs, &bins, d1, 1, false));
+        }
+        if base.k100.is_none() && n_live > 10 {
+            let k_eff = MAX_CALIBRATED_K.min(n_live);
+            // 500 queries * 100 hits = 50k hits (2.5x the sample size of 2k * 10) at 4x lower build cost.
+            let nq100 = nq.min(500);
+            base.k100 = Some(self.learn_k_table(&qs[..nq100 * d], &bins[..nq100], &d100[..nq100], k_eff, true));
+        }
+        base
+    }
+
+    /// Full multi-`k` (`k ∈ {1, 10, 100}`) effort table from already-scaled questions and their true
+    /// `(d1, d10, d100)` thresholds. Reuses `k = 10` runs for `k = 1` whenever rerank pools match (`rerank >= 10` or exact walk).
+    fn learn_from_multi(&self, qs: &[f32], d1: &[f32], d10: &[f32], d100: &[f32]) -> Learned {
+        let d = self.dim;
+        let nq = d10.len();
+        let n_live = self.slot_of.len();
+        let z: Vec<f32> = self.run_learned(qs, &[], &[L1]).into_iter().map(|r| r.2).collect();
+        let mut sorted = z.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let cuts: Vec<f32> = (1..effort::N_BINS).map(|i| effort::quantile(&sorted, i as f64 / effort::N_BINS as f64)).collect();
+        let bins: Vec<usize> = z.iter().map(|&v| effort::bin_of(&cuts, v)).collect();
+        let share_k1 = self.k1_shares_k10_runs();
+        let (mut levels, mut corr10, mut corr1, mut checks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for &l in effort::L_GRID.iter() {
+            let runs = self.run_learned(qs, &[], &[l]);
+            let c10: Vec<u32> = runs
+                .iter()
+                .zip(d10)
+                .map(|(r, &t)| r.0.iter().filter(|&&dd| effort::within_tie(self.metric, dd, t)).count().min(10) as u32)
+                .collect();
+            let mean10 = c10.iter().map(|&v| v as f64).sum::<f64>() / (10.0 * nq.max(1) as f64);
+            let mean1 = if share_k1 {
+                let c1: Vec<u32> = runs
+                    .iter()
+                    .zip(d1)
+                    .map(|(r, &t)| usize::from(r.0.first().is_some_and(|&dd| effort::within_tie(self.metric, dd, t))) as u32)
+                    .collect();
+                let m = c1.iter().map(|&v| v as f64).sum::<f64>() / (nq.max(1) as f64);
+                corr1.push(c1);
+                m
+            } else {
+                1.0
+            };
+            levels.push(l);
+            corr10.push(c10);
+            checks.push(runs.iter().map(|r| r.1).collect::<Vec<u64>>());
+            let done_recall = mean10 >= effort::ENOUGH && (!share_k1 || mean1 >= effort::ENOUGH);
+            if done_recall || self.beam_exhausted(10, l, n_live) {
+                break;
+            }
+        }
+        let mut learned = Learned::from_runs(cuts, &bins, levels.clone(), &corr10, &checks);
+        learned.k1 = Some(if share_k1 {
+            KTable::from_runs(1, &bins, levels, &corr1, &checks)
+        } else {
+            self.learn_k_table(qs, &bins, d1, 1, false)
+        });
+        if n_live > 10 {
+            let k_eff = MAX_CALIBRATED_K.min(n_live);
+            let nq100 = nq.min(500);
+            learned.k100 = Some(self.learn_k_table(&qs[..nq100 * d], &bins[..nq100], &d100[..nq100], k_eff, true));
+        }
+        learned
+    }
+
+    /// Run learned-effort searches at `k = 10` for already-scaled questions; per question: (found distances, checks, z).
+    fn run_learned(&self, qs: &[f32], cuts: &[f32], table: &[usize]) -> Vec<(Vec<f32>, u64, f32)> {
+        self.run_learned_k(qs, 10, cuts, table)
+    }
+
+    /// Run learned-effort searches at arbitrary `k` for already-scaled questions; per question: (found distances, checks, z).
+    fn run_learned_k(&self, qs: &[f32], k: usize, cuts: &[f32], table: &[usize]) -> Vec<(Vec<f32>, u64, f32)> {
+        let d = self.dim;
+        let lmax = table.iter().copied().max().unwrap_or(L1).max(L1).max(k);
         qs.par_chunks(d)
             .map_init(Scratch::default, |s, q| {
                 let plan = Plan::Learned { cuts, table, lmax };
-                let (mut ids, mut ds) = (vec![-1i64; 10], vec![f32::INFINITY; 10]);
-                let one = self.search_one(q, 10, &plan, s, &mut ids, &mut ds);
+                let (mut ids, mut ds) = (vec![-1i64; k], vec![f32::INFINITY; k]);
+                let one = self.search_one(q, k, &plan, s, &mut ids, &mut ds);
                 (ds[..one.n].to_vec(), one.checks, one.z)
             })
             .collect()
@@ -1377,7 +1595,7 @@ impl Index {
         self.search_one_rr(q, k, self.s.rerank, plan, s, ids, dists)
     }
 
-    /// `search_one` re-checking the first max(`rr`, k) entries with the full numbers (when the copies are on).
+    /// `search_one` re-checking the first `effective_rerank(rr, k, actual_l)` entries with the full numbers (when codes are on).
     #[allow(clippy::too_many_arguments)]
     fn search_one_rr(&self, q: &[f32], k: usize, rr: usize, plan: &Plan, s: &mut Scratch, ids: &mut [i64], dists: &mut [f32]) -> One {
         match &self.codes {
@@ -1385,16 +1603,17 @@ impl Index {
                 let Scratch { list, visited, prep, rerank, .. } = s;
                 c.prepare_search(q, prep);
                 let mut sc = CodeScore { codes: c, prep: &*prep };
-                let (mut checks, z) = self.walk_plan(k, rr, plan, list, visited, &mut sc);
+                let (mut checks, z, actual_l) = self.walk_plan(k, rr, plan, list, visited, &mut sc);
+                let eff_rr = effective_rerank(rr, k, actual_l);
                 let mut full = FullScore { metric: self.metric, q, store: &self.store };
-                let (n, rc) = finish_rerank(&self.graph, self.len() == self.n_used, list, k, rr, &mut full, rerank, ids, dists, |slots| self.prefetch_rerank(slots));
+                let (n, rc) = finish_rerank(&self.graph, self.len() == self.n_used, list, k, eff_rr, &mut full, rerank, ids, dists, |slots| self.prefetch_rerank(slots));
                 checks += rc;
                 One { n, checks, rechecks: rc, z }
             }
             None => {
                 let Scratch { list, visited, .. } = s;
                 let mut sc = FullScore { metric: self.metric, q, store: &self.store };
-                let (checks, z) = self.walk_plan(k, rr, plan, list, visited, &mut sc);
+                let (checks, z, _) = self.walk_plan(k, rr, plan, list, visited, &mut sc);
                 let n = finish_plain(&self.graph, list, k, ids, dists);
                 One { n, checks, rechecks: 0, z }
             }
@@ -1418,8 +1637,9 @@ impl Index {
         }
     }
 
-    /// The walk for one search plan: fixed list size, or the learned effort's two stages; `rr` is the re-check
-    /// count the answer will read. Returns (checks, z).
+    /// The walk for one search plan: fixed list size, or the learned effort's two stages; `rr` is the base
+    /// re-check count (`effective_rerank` scales it with `k` and logical beam `l`, independent of backing
+    /// `graph.capacity()` so save/load answers stay identical). Returns `(checks, z, logical_l)`.
     fn walk_plan<S: Score>(
         &self,
         k: usize,
@@ -1428,45 +1648,52 @@ impl Index {
         list: &mut SortedList,
         visited: &mut crate::search::Visited,
         sc: &mut S,
-    ) -> (u64, f32) {
+    ) -> (u64, f32, usize) {
         visited.begin(self.graph.capacity());
         let max_list = self.graph.capacity().max(1);
-        let reads = if self.codes.is_some() { rr.max(k) } else { k }.min(max_list);
-        let (cap, first) = match plan {
+        let has_codes = self.codes.is_some();
+        let reads_for = |logical_l: usize| if has_codes { effective_rerank(rr, k, logical_l) } else { k }.min(max_list);
+        let (cap, first, mut chosen_l) = match plan {
             Plan::Fixed(l) => {
-                let l_clamped = (*l).min(max_list);
-                (l_clamped.max(reads).saturating_add(1), l_clamped.saturating_add(1))
+                let logical_l = (*l).max(k);
+                let l_clamped = logical_l.min(max_list);
+                let eff_reads = reads_for(logical_l);
+                (l_clamped.max(eff_reads).saturating_add(1), l_clamped.saturating_add(1), logical_l)
             }
             Plan::Learned { lmax, .. } => {
-                let l_clamped = (*lmax).min(max_list);
-                (l_clamped.max(reads).max(k.min(max_list)).saturating_add(1), L1.min(max_list).saturating_add(1))
+                let logical_max = (*lmax).max(L1).max(k);
+                let l_clamped = logical_max.min(max_list);
+                let max_reads = reads_for(logical_max);
+                (l_clamped.max(max_reads).saturating_add(1), L1.min(max_list).saturating_add(1), L1.max(k))
             }
         };
         list.reset(cap);
-        let stage_limit = |z: f32| match plan {
-            Plan::Fixed(_) => first,
+        let beam_for = |z: f32| match plan {
+            Plan::Fixed(l) => (*l).max(k),
             Plan::Learned { cuts, table, .. } => {
                 let bin = effort::bin_of(cuts, z).min(table.len() - 1);
-                table[bin].max(L1).max(k).min(max_list).saturating_add(1)
+                table[bin].max(L1).max(k)
             }
         };
         let mut z = 0.0;
         let all_live = self.slot_of.len() == self.n_used;
         if (self.start as usize) < self.graph.capacity() && self.graph.is_alive(self.start as usize) {
-            let record_stage1 = matches!(plan, Plan::Learned { .. }) || reads > first;
+            let record_stage1 = matches!(plan, Plan::Learned { .. }) || reads_for(chosen_l) > first;
             let grow = |kth: f32| {
                 if matches!(plan, Plan::Learned { .. }) {
                     z = -kth;
                 }
-                stage_limit(z)
+                let l_logical = beam_for(z);
+                chosen_l = l_logical;
+                (l_logical.min(max_list).saturating_add(1), reads_for(l_logical))
             };
             let res = if all_live {
-                crate::search::heap_walk_with::<S, false>(&self.graph, self.start, visited, sc, list, first, reads, record_stage1, grow)
+                crate::search::heap_walk_with::<S, false>(&self.graph, self.start, visited, sc, list, first, record_stage1, grow)
             } else {
-                crate::search::heap_walk_with::<S, true>(&self.graph, self.start, visited, sc, list, first, reads, record_stage1, grow)
+                crate::search::heap_walk_with::<S, true>(&self.graph, self.start, visited, sc, list, first, record_stage1, grow)
             };
             if let Some(checks) = res {
-                return (checks, z);
+                return (checks, z, chosen_l);
             }
             list.reset(cap);
             visited.begin(self.graph.capacity());
@@ -1482,11 +1709,13 @@ impl Index {
             // Stage-1 hardness is always measured at L1 (10) so it matches the cuts learned during calibration.
             z = -self.kth_alive(list, L1);
             // Stage 2 must expand at least k candidates (bounded by graph capacity) so k > table[b] never underfills.
-            let grow = stage_limit(z);
-            list.shrink_cap(grow.max(reads.saturating_add(1)));
+            let l_logical = beam_for(z);
+            chosen_l = l_logical;
+            let grow = l_logical.min(max_list).saturating_add(1);
+            list.shrink_cap(grow.max(reads_for(l_logical).saturating_add(1)));
             checks += go(list, visited, sc, grow);
         }
-        (checks, z)
+        (checks, z, chosen_l)
     }
 
     /// Distance of the k-th alive entry in the list (of the last alive one if there are fewer).
@@ -2187,10 +2416,15 @@ impl Index {
                 if !t.is_finite() || !(0.0..=1.0).contains(&t) {
                     return err("target must be a finite number between 0 and 1");
                 }
+                if k > MAX_CALIBRATED_K {
+                    return err(format!(
+                        "learned effort targets are calibrated for k <= {MAX_CALIBRATED_K}; pass list_size / Effort::List for k={k}"
+                    ));
+                }
                 match self.calibrated() {
                     Some(c) => {
-                        let tab = c.table.table_array(t);
-                        let lmax = tab.iter().copied().max().unwrap_or(L1).max(L1);
+                        let tab = c.table.table_array_for_k(t, k);
+                        let lmax = tab.iter().copied().max().unwrap_or(L1).max(L1).max(k);
                         let ep = c.epoch;
                         (Some(c), tab, lmax, ep)
                     }
@@ -2240,7 +2474,7 @@ impl Index {
                     &q[i * d..(i + 1) * d]
                 };
                 let plan = match effort {
-                    Effort::List(l) => Plan::Fixed(l.min(self.n_used).max(k)),
+                    Effort::List(l) => Plan::Fixed(l.min(self.n_used.saturating_mul(2).max(1)).max(k)),
                     Effort::Target(_) => Plan::Learned { cuts, table: &table, lmax },
                 };
                 let r = self.search_one(qrow, k, &plan, s, oi, od);
@@ -2908,6 +3142,24 @@ fn attach_edge_protected(
     false
 }
 
+/// Effective exact-rerank pool size for a query returning `k` results with logical beam width `l` and
+/// configured `base_rr` (tuned at `k = 10`). Monotonically non-decreasing in `base_rr`, `k`, and `l`:
+/// - `base_rr <= 1`: exact-scores only the returned `k` items (preserves explicit opt-out / raw-code tests).
+/// - `base_rr >= 2`: scales with `k` beyond `10` up to `max(2*k, base_rr)` (keeping `k = 100` within the
+///   256-row prefetch budget), and widens to `l / 2` on high-recall beams so small `rerank` never caps 99%+ recall.
+#[inline]
+pub(crate) fn effective_rerank(base_rr: usize, k: usize, l: usize) -> usize {
+    if base_rr <= 1 {
+        return k;
+    }
+    let k_rr = if k <= 10 {
+        base_rr.max(k)
+    } else {
+        base_rr.saturating_mul(k).div_ceil(10).min(k.saturating_mul(2).max(base_rr)).max(k)
+    };
+    k_rr.max(l / 2)
+}
+
 /// Scale-relative exact-tie tolerance for `check_codec_fidelity` (invariant to rescaling `x -> c * x`).
 #[inline]
 fn scale_relative_tol(metric: Metric, tk: f64, qn2: f64) -> f64 {
@@ -3243,6 +3495,231 @@ mod tests {
             });
         }
         assert!(!s.target_missed(), "k!=10 target miss must not trigger k=10 auto-relearn");
+    }
+
+    #[test]
+    fn effective_rerank_is_monotonic_and_breaks_99pct_ceiling() {
+        // Monotonicity + explicit <=1 opt-out preservation.
+        for k in [1usize, 10, 50, 100] {
+            assert_eq!(effective_rerank(0, k, 400), k);
+            assert_eq!(effective_rerank(1, k, 400), k);
+            assert_eq!(effective_rerank(50, 10, 100), 50);
+            assert_eq!(effective_rerank(50, 10, 400), 200);
+            assert_eq!(effective_rerank(15, 10, 400), 200);
+            assert_eq!(effective_rerank(15, 100, 100), 150);
+            assert_eq!(effective_rerank(50, 100, 100), 200);
+            assert_eq!(effective_rerank(200, 100, 100), 200);
+            for rr in [0usize, 1, 2, 15, 50, 200] {
+                assert!(effective_rerank(rr, k, 100) <= effective_rerank(rr, k, 400));
+                assert!(effective_rerank(rr, k, 400) <= effective_rerank(rr + 1, k, 400));
+            }
+        }
+
+        // Real index with 4-bit codes + small rerank=15 must break the 99% recall ceiling cleanly.
+        let (n, d) = (1500, 32);
+        let x = data(n, d, 811);
+        let tq = data(300, d, 812);
+        let q = data(120, d, 813);
+        let s = Settings {
+            r: 24,
+            l_build: 64,
+            code_bits: 4,
+            question_bits: 16,
+            rerank: 15,
+            tune: Tune::Off,
+            question_links: Switch::Off,
+            effort_questions: 300,
+            ..Settings::default()
+        };
+        let mut idx = Index::new(d, Metric::Cos, s).unwrap();
+        idx.build_auto_ids(&x, Some(&tq)).unwrap();
+
+        let exact_recall = |out: &SearchOut, k: usize| -> f64 {
+            let mut hits = 0usize;
+            for (qi, qrow) in q.chunks_exact(d).enumerate() {
+                let mut qn = qrow.to_vec();
+                normalize(&mut qn);
+                let mut dists: Vec<f32> = x
+                    .chunks_exact(d)
+                    .map(|row| {
+                        let mut rn = row.to_vec();
+                        normalize(&mut rn);
+                        Metric::Cos.distance(&qn, &rn)
+                    })
+                    .collect();
+                let kth = *dists.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b)).1;
+                hits += out.dists[qi * k..(qi + 1) * k]
+                    .iter()
+                    .filter(|&&dd| effort::within_tie(Metric::Cos, dd, kth))
+                    .count()
+                    .min(k);
+            }
+            hits as f64 / ((q.len() / d) * k) as f64
+        };
+
+        // High target (0.99) with rerank=15 + 4-bit codes must achieve >= 0.975 recall@10.
+        let out99 = idx.search(&q, 10, Effort::Target(0.99)).unwrap();
+        let rec99 = exact_recall(&out99, 10);
+        assert!(rec99 >= 0.975, "4-bit rerank=15 target=0.99 recall@10 stuck at {rec99:.4}");
+
+        // k-aware calibration: k=1, k=10, k=50, k=100 all hit their targets; k=101 rejected cleanly.
+        let out1 = idx.search(&q, 1, Effort::Target(0.95)).unwrap();
+        assert!(exact_recall(&out1, 1) >= 0.90);
+        let out100 = idx.search(&q, 100, Effort::Target(0.95)).unwrap();
+        let rec100 = exact_recall(&out100, 100);
+        assert!(rec100 >= 0.92, "k=100 target=0.95 recall@100 too low: {rec100:.4}");
+        assert!(idx.search(&q, 101, Effort::Target(0.95)).is_err());
+        assert!(idx.effort_table_for_k(0.95, 101).is_err());
+
+        // effort_k.bin round-trips identically through save/load.
+        let (t1_a, _) = idx.effort_table_for_k(0.95, 1).unwrap();
+        let (t100_a, _) = idx.effort_table_for_k(0.95, 100).unwrap();
+        let dir = std::env::temp_dir().join(format!("vindex-k-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        idx.save(&dir).unwrap();
+        let loaded = Index::load(&dir, crate::persist::Numbers::Ram).unwrap();
+        assert_eq!(loaded.effort_table_for_k(0.95, 1).unwrap().0, t1_a);
+        assert_eq!(loaded.effort_table_for_k(0.95, 100).unwrap().0, t100_a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr18_round1_regressions_low_rerank_k1_capacity_invariance_and_exhaustive_rerank() {
+        // 1. Codex P0 #1: rerank=2 (< 10) must calibrate k=1 separately so k=1 search hits its target (no k=10 mismatch).
+        let x = data(400, 32, 911);
+        let tq = data(120, 32, 912);
+        let s_low_rr = Settings {
+            r: 16,
+            l_build: 48,
+            code_bits: 4,
+            question_bits: 16,
+            rerank: 2,
+            tune: Tune::Off,
+            question_links: Switch::Off,
+            effort_questions: 120,
+            ..Settings::default()
+        };
+        let mut idx = Index::new(32, Metric::Cos, s_low_rr).unwrap();
+        idx.build_auto_ids(&x, Some(&tq)).unwrap();
+        let cal = idx.calibrated().unwrap();
+        assert_eq!(cal.table.k1.as_ref().unwrap().k, 1);
+        // k=1 checks at L=10 must be strictly lower than k=10 checks at L=10 because rerank pools differ (5 vs 10).
+        let k1_chk: f64 = cal.table.k1.as_ref().unwrap().checks[..effort::N_BINS].iter().sum();
+        let k10_chk: f64 = cal.table.checks[..effort::N_BINS].iter().sum();
+        assert!(k1_chk < k10_chk, "expected k=1 to run separately when rerank<10 ({k1_chk} vs {k10_chk})");
+
+        // 2. Codex P0 #2: save/load with differing backing capacity must produce BIT-FOR-BIT identical answers.
+        let x110 = data(110, 16, 913);
+        let q110 = data(20, 16, 914);
+        let s_cap = Settings {
+            r: 12,
+            l_build: 32,
+            code_bits: 4,
+            question_bits: 16,
+            rerank: 15,
+            spare: 0.2,
+            tune: Tune::Off,
+            question_links: Switch::Off,
+            learned_effort: false,
+            ..Settings::default()
+        };
+        let mut a = Index::new(16, Metric::Cos, s_cap).unwrap();
+        a.build_auto_ids(&x110, None).unwrap();
+        // Force a larger backing capacity via add/delete without changing live vectors (mimics grown graph).
+        a.add_batch(&(1000..1040).collect::<Vec<_>>(), &data(40, 16, 915)).unwrap();
+        a.delete_batch(&(1000..1040).collect::<Vec<_>>()).unwrap();
+        let dir = std::env::temp_dir().join(format!("vindex-cap-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        a.save(&dir).unwrap();
+        let b = Index::load(&dir, crate::persist::Numbers::Ram).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_a = a.search(&q110, 10, Effort::List(150)).unwrap();
+        let out_b = b.search(&q110, 10, Effort::List(150)).unwrap();
+        assert_eq!(out_a.ids, out_b.ids, "save/load must not change answers across capacity changes");
+        assert_eq!(out_a.dists, out_b.dists);
+
+        // 3. Codex P1 #3: 100-item 4-bit IP with rr=15 must continue calibration past L=100 until rerank is exhaustive (L=200).
+        let n_ip = 100;
+        let mut x_ip = vec![0.0f32; n_ip * n_ip];
+        for i in 0..n_ip {
+            x_ip[i * n_ip + i] = 1.0;
+        }
+        for j in 0..n_ip {
+            x_ip[(n_ip - 1) * n_ip + j] = -1000.0;
+        }
+        let q_ip = x_ip[..(n_ip - 1) * n_ip].to_vec();
+        let s_ip = Settings {
+            r: 16,
+            l_build: 32,
+            code_bits: 4,
+            question_bits: 16,
+            rerank: 15,
+            tune: Tune::Off,
+            question_links: Switch::Off,
+            effort_questions: 99,
+            ..Settings::default()
+        };
+        let mut idx_ip = Index::new(n_ip, Metric::Ip, s_ip).unwrap();
+        idx_ip.build_auto_ids(&x_ip, None).unwrap();
+        idx_ip.learn_effort(&q_ip).unwrap();
+        let out_ip = idx_ip.search(&q_ip, 1, Effort::Target(0.99)).unwrap();
+        let exact_hits = out_ip.dists.iter().filter(|&&dd| dd < -0.5).count();
+        assert_eq!(exact_hits, n_ip - 1, "expected 99/99 hits with exhaustive rerank at L=200, got {exact_hits}");
+
+        // 4. Codex R2 P0 #1: 300-item 4-bit IP with rr=20, k=100 must NOT false-plateau at L=300..400 (both rr=200).
+        let n300 = 300;
+        let mut x300 = vec![0.0f32; n300 * n300];
+        for i in 0..n300 {
+            x300[i * n300 + i] = 1.0;
+        }
+        for j in 0..n300 {
+            x300[(n300 - 1) * n300 + j] = -1000.0;
+        }
+        let mut q300 = vec![0.0f32; 20 * n300];
+        for qi in 0..20 {
+            for j in 0..100 {
+                q300[qi * n300 + ((qi * 7 + j) % (n300 - 1))] = 1.0;
+            }
+        }
+        let s300 = Settings {
+            r: 16,
+            l_build: 32,
+            code_bits: 4,
+            question_bits: 16,
+            rerank: 20,
+            tune: Tune::Off,
+            question_links: Switch::Off,
+            effort_questions: 20,
+            ..Settings::default()
+        };
+        let mut idx300 = Index::new(n300, Metric::Ip, s300).unwrap();
+        idx300.build_auto_ids(&x300, Some(&q300)).unwrap();
+        let out300 = idx300.search(&q300, 100, Effort::Target(0.99)).unwrap();
+        let rec300 = out300.dists.iter().filter(|&&dd| dd < -0.5).count() as f64 / (20.0 * 100.0);
+        assert!(rec300 >= 0.99, "expected >=0.99 recall@100 without false plateau at L=400, got {rec300:.4}");
+
+        // 5. Codex R2 P0 #2: build 11 items -> delete 1 -> compact to 10 -> save/load must succeed.
+        let mut idx11 = Index::new(8, Metric::Cos, Settings { r: 6, l_build: 16, tune: Tune::Off, question_links: Switch::Off, effort_questions: 20, ..Settings::default() }).unwrap();
+        idx11.build_auto_ids(&data(11, 8, 920), Some(&data(20, 8, 921))).unwrap();
+        idx11.delete(0).unwrap();
+        idx11.compact().unwrap();
+        let dir11 = std::env::temp_dir().join(format!("vindex-compact-11to10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir11);
+        idx11.save(&dir11).unwrap();
+        let loaded11 = Index::load(&dir11, crate::persist::Numbers::Ram).unwrap();
+        assert_eq!(loaded11.len(), 10);
+        let _ = std::fs::remove_dir_all(&dir11);
+
+        // 6. Codex R2 P0 #3: effort_questions=0 with train_queries must NOT emit an unloadable 0-question effort table.
+        let mut idx0 = Index::new(8, Metric::Cos, Settings { r: 6, l_build: 16, tune: Tune::Off, question_links: Switch::Off, effort_questions: 0, ..Settings::default() }).unwrap();
+        idx0.build_auto_ids(&data(32, 8, 922), Some(&data(20, 8, 923))).unwrap();
+        assert!(!idx0.has_learned_effort());
+        let dir0 = std::env::temp_dir().join(format!("vindex-eq0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir0);
+        idx0.save(&dir0).unwrap();
+        let loaded0 = Index::load(&dir0, crate::persist::Numbers::Ram).unwrap();
+        assert!(!loaded0.has_learned_effort());
+        let _ = std::fs::remove_dir_all(&dir0);
     }
 
     #[test]
