@@ -108,16 +108,29 @@ impl Index {
                 ));
             }
             if let Some(action) = h.codec_fallback {
-                out.push(note(
-                    format!("Day-0 quantization self-check switched walk scorer to {action}."),
-                    format!(
-                        "Initial coded shortlist measured {:.1}% recall ({:.1}% zero-hit) across {} distinct probes; \
-                         switched automatically to preserve accuracy.",
-                        100.0 * h.initial_codec_recall,
-                        100.0 * h.initial_codec_zero_hits,
-                        h.codec_probes,
-                    ),
-                ));
+                if h.codec_repaired {
+                    out.push(note(
+                        format!("Day-0 quantization self-check switched walk scorer to {action}."),
+                        format!(
+                            "Initial coded shortlist measured {:.1}% recall ({:.1}% zero-hit) across {} distinct probes; \
+                             switched automatically to preserve accuracy.",
+                            100.0 * h.initial_codec_recall,
+                            100.0 * h.initial_codec_zero_hits,
+                            h.codec_probes,
+                        ),
+                    ));
+                } else {
+                    out.push(note(
+                        format!("Day-0 quantization self-check failed ({action})."),
+                        format!(
+                            "Initial coded shortlist measured {:.1}% recall ({:.1}% zero-hit) across {} distinct probes, \
+                             and could not be fully repaired within max_bytes_per_item; raise max_bytes_per_item or set code_bits=0.",
+                            100.0 * h.initial_codec_recall,
+                            100.0 * h.initial_codec_zero_hits,
+                            h.codec_probes,
+                        ),
+                    ));
+                }
             }
         }
 

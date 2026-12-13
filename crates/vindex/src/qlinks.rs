@@ -12,10 +12,11 @@ use crate::store::Store;
 pub const SAMPLE: usize = 256;
 
 /// The test: median distance from a sampled training question to its nearest item, over the median
-/// from a sampled item to its nearest other item (about 1.0 when questions look like items).
-/// Uses Euclidean distance (`sqrt(l2sq)`) for `Metric::L2` and cosine angle (`1 - cos`) for `Cos`/`Ip`.
-/// Returns `(ratio, the items' median, checks made)`; if `gap == 0` (e.g. duplicate-heavy data),
-/// returns `(1.0, 0.0, checks)` so duplicates never trigger a spurious OOD explosion.
+/// from a sampled item to its nearest distinct other item (about 1.0 when questions look like items).
+/// Uses squared L2 distance for `Metric::L2` and cosine angle (`1 - cos`, equal to `0.5 * l2sq` on unit
+/// vectors) for `Cos`/`Ip`, so the shared `ood_ratio = 1.5` threshold has identical scale across metrics.
+/// Returns `(ratio, the items' median, checks made)`; if all items are identical (`gap == 0`),
+/// returns `(1.0, 0.0, checks)`.
 pub fn questions_unlike_items(
     store: &Store,
     alive: &[u32],
@@ -32,46 +33,69 @@ pub fn questions_unlike_items(
     let qs = rng.sample(nq, SAMPLE.min(nq));
     let its = rng.sample(alive.len(), SAMPLE.min(alive.len()));
     let checks = ((qs.len() + its.len()) * alive.len()) as u64;
-    let (mut dq, mut di): (Vec<f32>, Vec<f32>) = if metric == Metric::L2 {
-        (
-            qs.par_iter().map(|&i| nearest_l2(store, alive, &train_q[i * dim..(i + 1) * dim], None)).collect(),
-            its.par_iter().map(|&i| nearest_l2(store, alive, store.row(alive[i] as usize), Some(i))).collect(),
-        )
-    } else {
-        let inv_norm = inv_norms(store, alive);
-        (
-            qs.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, &train_q[i * dim..(i + 1) * dim], None)).collect(),
-            its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect(),
-        )
-    };
+    if metric == Metric::L2 {
+        let mut dq: Vec<f64> =
+            qs.par_iter().map(|&i| nearest_l2_f64(store, alive, &train_q[i * dim..(i + 1) * dim], None)).collect();
+        let mut di: Vec<f64> =
+            its.par_iter().map(|&i| nearest_l2_f64(store, alive, store.row(alive[i] as usize), Some(i))).collect();
+        let gap64 = median_f64(&mut di);
+        if !(gap64 > 0.0 && gap64.is_finite()) {
+            return (1.0, 0.0, checks);
+        }
+        let q_med64 = median_f64(&mut dq);
+        let ratio = if q_med64.is_finite() {
+            let r64 = q_med64 / gap64;
+            if r64.is_finite() { r64.min(f32::MAX as f64) as f32 } else { f32::MAX }
+        } else {
+            1.0
+        };
+        let gap32 = if gap64 <= f32::MAX as f64 { gap64 as f32 } else { f32::MAX };
+        return (ratio, gap32, checks);
+    }
+    let inv_norm = inv_norms(store, alive);
+    let mut dq: Vec<f32> =
+        qs.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, &train_q[i * dim..(i + 1) * dim], None)).collect();
+    let mut di: Vec<f32> =
+        its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
     let gap = median(&mut di);
     if !(gap > 0.0 && gap.is_finite()) {
         return (1.0, 0.0, checks);
     }
     let q_med = median(&mut dq);
-    let ratio = if q_med.is_finite() { (q_med as f64 / gap as f64) as f32 } else { 1.0 };
+    let ratio = if q_med.is_finite() {
+        let r64 = q_med as f64 / gap as f64;
+        if r64.is_finite() { r64.min(f32::MAX as f64) as f32 } else { f32::MAX }
+    } else {
+        1.0
+    };
     (ratio, gap, checks)
 }
 
-/// The second half of the test alone: the median nearest-neighbor distance among sampled items
-/// (Euclidean for `Metric::L2`, cosine angle for `Cos`/`Ip`). Returns `(median, checks made)`.
+/// The second half of the test alone: the median nearest-distinct-neighbor distance among sampled items
+/// (squared L2 for `Metric::L2`, cosine angle for `Cos`/`Ip`). Returns `(median, checks made)`.
 pub fn items_gap(store: &Store, alive: &[u32], metric: Metric, seed: u64) -> (f32, u64) {
     if alive.len() < 2 {
         return (0.0, 0);
     }
     let its = Rng::new(seed).sample(alive.len(), SAMPLE.min(alive.len()));
-    let mut di: Vec<f32> = if metric == Metric::L2 {
-        its.par_iter().map(|&i| nearest_l2(store, alive, store.row(alive[i] as usize), Some(i))).collect()
-    } else {
-        let inv_norm = inv_norms(store, alive);
-        its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect()
-    };
-    (median(&mut di), (its.len() * alive.len()) as u64)
+    let checks = (its.len() * alive.len()) as u64;
+    if metric == Metric::L2 {
+        let mut di: Vec<f64> =
+            its.par_iter().map(|&i| nearest_l2_f64(store, alive, store.row(alive[i] as usize), Some(i))).collect();
+        let g64 = median_f64(&mut di);
+        let g32 = if g64.is_finite() { g64.min(f32::MAX as f64) as f32 } else { f32::INFINITY };
+        return (g32, checks);
+    }
+    let inv_norm = inv_norms(store, alive);
+    let mut di: Vec<f32> =
+        its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
+    (median(&mut di), checks)
 }
 
-/// Euclidean distance (`sqrt(l2sq)`) to the nearest item (skipping position `skip`), using an `f64`
-/// fallback before taking `sqrt` when `f32` squared L2 overflows on large finite coordinates (`>= 1e19`).
-fn nearest_l2(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) -> f32 {
+/// Squared L2 distance in `f64` to the nearest item (skipping position `skip`, and skipping exact
+/// bit-identical duplicates when measuring the item-to-item baseline `skip.is_some()` so duplicate-heavy
+/// data does not collapse `item_gap` to 0). Never overflows or underflows on finite `f32` inputs.
+fn nearest_l2_f64(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) -> f64 {
     let mut best = f64::INFINITY;
     for (i, &u) in alive.iter().enumerate() {
         if Some(i) == skip {
@@ -79,7 +103,7 @@ fn nearest_l2(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) -> f
         }
         let row = store.row(u as usize);
         let d2_32 = Metric::L2.distance(v, row);
-        let d2 = if d2_32.is_finite() {
+        let d2 = if d2_32.is_finite() && d2_32 > 0.0 {
             d2_32 as f64
         } else {
             v.iter()
@@ -90,11 +114,33 @@ fn nearest_l2(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) -> f
                 })
                 .sum::<f64>()
         };
+        if skip.is_some() && d2 == 0.0 {
+            continue;
+        }
         if d2 < best {
             best = d2;
         }
     }
-    if best.is_finite() { best.max(0.0).sqrt() as f32 } else { f32::INFINITY }
+    if best.is_finite() {
+        best.max(0.0)
+    } else if skip.is_some() {
+        0.0 // every other item was an exact duplicate
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn median_f64(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
 }
 
 fn inv_norms(store: &Store, alive: &[u32]) -> Vec<f64> {
@@ -122,6 +168,9 @@ fn nearest_angle(store: &Store, alive: &[u32], inv_norm: &[f64], v: &[f32], skip
             continue;
         }
         let row = store.row(u as usize);
+        if skip.is_some() && crate::index::rows_bit_equal(v, row) {
+            continue;
+        }
         let d = dot(v, row);
         let d64 = if d.is_finite() {
             d as f64
@@ -133,7 +182,13 @@ fn nearest_angle(store: &Store, alive: &[u32], inv_norm: &[f64], v: &[f32], skip
             best = c;
         }
     }
-    if best.is_finite() { (1.0 - best) as f32 } else { 1.0 }
+    if best.is_finite() {
+        (1.0 - best) as f32
+    } else if skip.is_some() {
+        0.0 // every other item was an exact duplicate
+    } else {
+        1.0
+    }
 }
 
 /// numpy's median: the middle value, or the mean of the two middle values.

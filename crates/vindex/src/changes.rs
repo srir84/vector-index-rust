@@ -301,9 +301,12 @@ impl Index {
         self.change_checks += checks;
         if !dup_nbrs.is_empty() {
             // Splice every former predecessor of `u` to the ring successor (last duplicate neighbor) and
-            // chain `u`'s duplicate neighbors together so every path `pred -> u -> dup_nbr` stays intact.
+            // chain `u`'s duplicate neighbors together without blindly overwriting live edges.
+            // If any splice hits a full adjacency list of live neighbors, invoke spanning-tree-protected
+            // reachability repair so no unrelated item is ever disconnected.
             let ring_succ = *dup_nbrs.last().unwrap();
             let slots = self.graph.slots;
+            let mut needs_reachability_repair = false;
             let mut ensure_edge = |src: u32, dst: u32| {
                 if src == dst || slots == 0 || !self.graph.is_alive(src as usize) || !self.graph.is_alive(dst as usize) {
                     return;
@@ -319,8 +322,10 @@ impl Index {
                 } else if deg < slots {
                     self.graph.nbrs[base + deg] = dst;
                     self.graph.deg[src as usize] = (deg + 1) as u32;
+                } else if let Some(pos) = (0..deg).find(|&j| !self.graph.is_alive(self.graph.nbrs[base + j] as usize)) {
+                    self.graph.nbrs[base + pos] = dst;
                 } else {
-                    self.graph.nbrs[base + deg - 1] = dst;
+                    needs_reachability_repair = true;
                 }
             };
             for &pred in &dup_preds {
@@ -330,6 +335,10 @@ impl Index {
                 for w in 0..dup_nbrs.len() {
                     ensure_edge(dup_nbrs[w], dup_nbrs[(w + 1) % dup_nbrs.len()]);
                 }
+            }
+            if needs_reachability_repair {
+                let remaining = self.repair_reachability_only();
+                self.record_reachability_health(remaining);
             }
         }
         self.ext[u as usize] = NO_ID;

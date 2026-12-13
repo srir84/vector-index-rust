@@ -64,7 +64,14 @@ impl SortedList {
     pub fn insert(&mut self, d: f32, id: u32) {
         debug_assert!(id < OPENED);
         let size = self.size;
-        if size == self.cap && (d >= self.e[size - 1].d || d.is_nan()) {
+        if d.is_nan() {
+            if size < self.cap {
+                self.e[size] = Entry { d, tag: id };
+                self.size = size + 1;
+            }
+            return;
+        }
+        if size == self.cap && d >= self.e[size - 1].d {
             return;
         }
         let lo = upper_bound(&self.e[..size], d);
@@ -607,6 +614,14 @@ mod tests {
         assert_eq!(ids(&l), [4, 2, 6]);
         l.shrink_cap(2);
         assert_eq!(ids(&l), [4, 2]);
+        // NaN inserted into a non-full list must never jump ahead of finite entries at index 0.
+        let mut ln = SortedList::default();
+        ln.reset(4);
+        ln.insert(0.5, 1);
+        ln.insert(f32::NAN, 99);
+        ln.insert(0.2, 2);
+        assert_eq!(ln.id(0), 2);
+        assert_eq!(ln.id(1), 1);
     }
 
     #[test]

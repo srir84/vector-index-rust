@@ -357,6 +357,8 @@ pub(crate) struct BuildHealth {
     pub(crate) initial_codec_recall: f64,
     pub(crate) initial_codec_zero_hits: f64,
     pub(crate) codec_fallback: Option<&'static str>,
+    /// True when `codec_fallback` actually repaired accuracy (false when blocked by `max_bytes_per_item`).
+    pub(crate) codec_repaired: bool,
 }
 
 /// The vector index.
@@ -818,20 +820,20 @@ impl Index {
                 self.question_links(links_q);
             }
         }
+        // Release flipped build copies now that linking is complete; mutations reconstruct lazily if needed.
+        self.flipped = None;
         // Wire exact-duplicate rings, anchor exact-zero Ip rows, and repair any disconnected components
         // before renumbering so every live item is reachable from `start` with zero format change.
         let (class_of, class_reps, unreachable) = self.repair_duplicates_and_reachability();
-        // Release flipped build copies now that linking is complete; mutations reconstruct lazily if needed.
-        self.flipped = None;
         if self.s.code_bits != 0 {
             self.progress.step("making the small copies", 0);
             self.make_codes();
         }
-        let (codec_probes, initial_codec_recall, initial_codec_zero_hits, codec_fallback) =
+        let (codec_probes, initial_codec_recall, initial_codec_zero_hits, codec_fallback, codec_repaired) =
             if self.s.tune == Tune::Auto && self.codes.is_some() {
                 self.check_codec_fidelity(&class_of, class_reps)
             } else {
-                (0, 1.0, 0.0, None)
+                (0, 1.0, 0.0, None, true)
             };
         if codec_fallback.is_some() {
             if let Some(t) = &mut self.tuning {
@@ -847,6 +849,7 @@ impl Index {
             initial_codec_recall,
             initial_codec_zero_hits,
             codec_fallback,
+            codec_repaired,
         });
         let mut effort_truth = None;
         if self.s.learned_effort {
@@ -1094,7 +1097,7 @@ impl Index {
                 let (ratio, gap, checks) = qlinks::questions_unlike_items(&self.store, &alive, train_q, self.dim, self.metric, 5);
                 self.build_checks += checks;
                 self.ood_ratio = Some(ratio);
-                if gap >= 0.0 && gap.is_finite() {
+                if alive.len() >= 2 && gap >= 0.0 && gap.is_finite() {
                     *self.item_gap.lock().unwrap_or_else(|e| e.into_inner()) = Some((gap, self.generation));
                 }
                 ratio > self.s.ood_ratio
@@ -1214,9 +1217,7 @@ impl Index {
         }
         // Preserve directed reachability after query-link pruning (e.g. duplicate-heavy graphs).
         let remaining = self.repair_reachability_only();
-        if let Some(h) = &mut self.build_health {
-            h.unreachable = remaining;
-        }
+        self.record_reachability_health(remaining);
         checks
     }
 
@@ -1661,18 +1662,25 @@ impl Index {
         }
 
         // 1. Wire exact-duplicate rings: each duplicate links to the next member in its class (1 slot).
+        //    Retry any edge rejected on the first pass (tight `r=2`) once sibling ring edges raise in-degrees.
         let mut indeg = if !dup_groups.is_empty() || self.metric == Metric::Ip {
             self.graph.in_degrees(n)
         } else {
             Vec::new()
         };
         if !dup_groups.is_empty() {
+            let mut deferred: Vec<(usize, u32)> = Vec::new();
             for grp in &dup_groups {
                 for w in 0..grp.len() {
                     let src = grp[w] as usize;
                     let dst = grp[(w + 1) % grp.len()];
-                    attach_edge_indeg(&mut self.graph, &mut indeg, src, dst);
+                    if !attach_edge_indeg(&mut self.graph, &mut indeg, src, dst) {
+                        deferred.push((src, dst));
+                    }
                 }
+            }
+            for (src, dst) in deferred {
+                let _ = attach_edge_indeg(&mut self.graph, &mut indeg, src, dst);
             }
         }
 
@@ -1693,8 +1701,9 @@ impl Index {
         (class_of, class_reps, remaining_unreachable)
     }
 
-    /// Lightweight reachability repair (used after query-link pruning rounds) preserving `Ip` zero-anchor if present.
-    fn repair_reachability_only(&mut self) -> usize {
+    /// Lightweight reachability repair (used after query-link pruning or duplicate-delete eviction),
+    /// preserving the `Ip` zero-anchor if present.
+    pub(crate) fn repair_reachability_only(&mut self) -> usize {
         if self.n_used == 0 || !self.graph.is_alive(self.start as usize) {
             return 0;
         }
@@ -1708,6 +1717,25 @@ impl Index {
             None
         };
         self.bridge_unreachable(ip_zero_target)
+    }
+
+    /// Update (or create) cached `BuildHealth` with a fresh verified reachability count at current generation.
+    pub(crate) fn record_reachability_health(&mut self, unreachable: usize) {
+        let gen = self.generation;
+        let live = self.slot_of.len();
+        let h = self.build_health.get_or_insert(BuildHealth {
+            generation: gen,
+            live_items: live,
+            unreachable,
+            codec_probes: 0,
+            initial_codec_recall: 1.0,
+            initial_codec_zero_hits: 0.0,
+            codec_fallback: None,
+            codec_repaired: true,
+        });
+        h.generation = gen;
+        h.live_items = live;
+        h.unreachable = unreachable;
     }
 
     /// Bridge any alive items unreachable from `start` without evicting any BFS spanning-tree edge
@@ -1768,10 +1796,11 @@ impl Index {
                         best_anchor = Some(cand);
                     }
                 }
-                // Fallback: if all 32 sampled anchors had only protected spanning-tree edges, scan all reachable nodes.
+                // Fallback: scan reachable nodes in reverse so newly bridged tails are checked first (avoids O(N^2) prefix rescan).
                 if best_anchor.is_none() {
                     best_anchor = reachable
                         .iter()
+                        .rev()
                         .copied()
                         .find(|&cand| can_attach_protected(&self.graph, &tree_parent, self.start, ip_zero_target, cand as usize, u32_id));
                 }
@@ -1801,11 +1830,11 @@ impl Index {
     }
 
     /// Day-0/build-time quantization fidelity self-check (runs when `tune == Tune::Auto` and codes exist).
+    /// Deterministic for a fixed `seed`: sorts `class_reps` by slot before seeded sampling.
     /// Progressive 2-stage sampling: evaluates 32 distinct-class probes first (fast-exiting on clean data) and
-    /// expands to 128 probes only if ambiguous or failing. Steps cleanly through `question_bits=32`, `rerank=200`
-    /// (only when the reference pool is large enough and the codec is non-blind), and `code_bits=0` (respecting
-    /// `max_bytes_per_item` when set).
-    fn check_codec_fidelity(&mut self, class_of: &[u32], class_reps: Vec<u32>) -> (usize, f64, f64, Option<&'static str>) {
+    /// expands to 128 probes only if ambiguous or failing without re-evaluating the first 32 probes.
+    /// Returns `(probes_used, initial_recall, initial_zero_hits, fallback_label, codec_repaired)`.
+    fn check_codec_fidelity(&mut self, class_of: &[u32], mut class_reps: Vec<u32>) -> (usize, f64, f64, Option<&'static str>, bool) {
         const FAST_PROBES: usize = 32;
         const MAX_PROBES: usize = 128;
         const MAX_REF: usize = 16_384;
@@ -1815,8 +1844,10 @@ impl Index {
 
         let n = self.n_used;
         if n < 64 || class_of.len() != n || class_reps.len() < 16 {
-            return (0, 1.0, 0.0, None);
+            return (0, 1.0, 0.0, None, true);
         }
+        // Sort class_reps by slot so seeded sampling is 100% deterministic despite per-build randomized SipHash.
+        class_reps.sort_unstable();
         let mut rng = Rng::new(self.s.seed ^ 0xC0DE_F1D3);
         let probe_idx = rng.sample(class_reps.len(), MAX_PROBES.min(class_reps.len()));
         let all_probes: Vec<u32> = probe_idx.into_iter().map(|i| class_reps[i]).collect();
@@ -1827,6 +1858,10 @@ impl Index {
             rng.sample(class_reps.len(), MAX_REF).into_iter().map(|i| class_reps[i]).collect()
         };
         ref_slots.sort_unstable();
+
+        let ref_other = ref_slots.len().saturating_sub(1);
+        let max_rr = (ref_other / 2).max(1);
+        let target_k = 10usize.min(max_rr);
 
         let metric = self.metric;
         let store = &self.store;
@@ -1848,7 +1883,7 @@ impl Index {
                         }
                         dists.push(exact_f64_dist(metric, q, store.row(u as usize)));
                     }
-                    let k = 10usize.min(dists.len());
+                    let k = target_k.min(dists.len());
                     if k == 0 {
                         return (0, f64::INFINITY, 0.0, 0);
                     }
@@ -1863,7 +1898,8 @@ impl Index {
             (res, checks)
         };
 
-        let eval = |codes: &Codes, probes: &[u32], truth: &[(usize, f64, f64, usize)], rerank: usize| -> (f64, f64, u64) {
+        // Return raw `(sum_recall, zero_hit_count, counted_probes, checks)` so Stage 2 merges without re-evaluating Stage 1.
+        let eval_raw = |codes: &Codes, probes: &[u32], truth: &[(usize, f64, f64, usize)], rerank: usize| -> (f64, usize, usize, u64) {
             let (sum_r, zeros, counted) = probes
                 .par_iter()
                 .zip(truth)
@@ -1875,8 +1911,10 @@ impl Index {
                     let q = store.row(p as usize);
                     let mut prep = crate::codes::Prepared::default();
                     codes.prepare_search(q, &mut prep);
-                    let rr = rerank.max(k);
-                    let mut top: Vec<(f32, u32)> = Vec::with_capacity(rr * 2);
+                    // Clamp shortlist to at most half the reference pool so a flat/collapsed codec can never
+                    // trivially swallow every distinct class, and huge `rerank` settings never over-allocate scratch.
+                    let rr = rerank.min(max_rr).max(k);
+                    let mut top: Vec<(f32, u32)> = Vec::with_capacity(rr.saturating_mul(2).min(ref_slots.len().max(2)));
                     let mut worst = f32::INFINITY;
                     let push_cand = |cd: f32, u: u32, top: &mut Vec<(f32, u32)>, worst: &mut f32| {
                         if top.len() < rr || cd < *worst {
@@ -1888,25 +1926,17 @@ impl Index {
                             }
                         }
                     };
-                    let mut idx = 0usize;
-                    while idx + 4 <= ref_slots.len() {
-                        let b = [ref_slots[idx], ref_slots[idx + 1], ref_slots[idx + 2], ref_slots[idx + 3]];
-                        let ds = codes.distance_n(&prep, b.map(|u| u as usize));
-                        for r in 0..4 {
-                            let u = b[r];
+                    // Route through `CodeScore::many` so `Codes::distance_n::<4>` stays single-caller inlined in search.
+                    let mut sc = CodeScore { codes, prep: &prep };
+                    let mut ds_buf = [0f32; 256];
+                    for chunk in ref_slots.chunks(256) {
+                        let ds = &mut ds_buf[..chunk.len()];
+                        sc.many(chunk, ds);
+                        for (&u, &cd) in chunk.iter().zip(ds.iter()) {
                             if class_of[u as usize] != pc {
-                                push_cand(ds[r], u, &mut top, &mut worst);
+                                push_cand(cd, u, &mut top, &mut worst);
                             }
                         }
-                        idx += 4;
-                    }
-                    while idx < ref_slots.len() {
-                        let u = ref_slots[idx];
-                        if class_of[u as usize] != pc {
-                            let cd = codes.distance(&prep, u as usize);
-                            push_cand(cd, u, &mut top, &mut worst);
-                        }
-                        idx += 1;
                     }
                     if top.len() > rr {
                         top.select_nth_unstable_by(rr - 1, |a, b| a.0.total_cmp(&b.0));
@@ -1928,10 +1958,13 @@ impl Index {
                 })
                 .reduce(|| (0.0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
             let checks = (probes.len() * ref_slots.len()) as u64;
+            (sum_r, zeros, counted, checks)
+        };
+        let finalize = |sum_r: f64, zeros: usize, counted: usize| -> (f64, f64) {
             if counted == 0 {
-                (1.0, 0.0, checks)
+                (1.0, 0.0)
             } else {
-                (sum_r / counted as f64, zeros as f64 / counted as f64, checks)
+                (sum_r / counted as f64, zeros as f64 / counted as f64)
             }
         };
 
@@ -1944,41 +1977,42 @@ impl Index {
         let fast_n = FAST_PROBES.min(all_probes.len());
         let (mut truth, c_t1) = compute_truth(&all_probes[..fast_n]);
         self.build_checks += c_t1;
-        let (r1, z1, c_e1) = eval(&codes, &all_probes[..fast_n], &truth, orig_rr);
+        let (sr1, z1_cnt, n1, c_e1) = eval_raw(&codes, &all_probes[..fast_n], &truth, orig_rr);
         self.build_checks += c_e1;
+        let (r1, z1) = finalize(sr1, z1_cnt, n1);
         if r1 >= FAST_RECALL && z1 == 0.0 {
             self.codes = Some(codes);
-            return (fast_n, r1, z1, None);
+            return (fast_n, r1, z1, None, true);
         }
 
-        // Stage 2: expand to all probes (up to 128) for high-confidence decision.
-        if all_probes.len() > fast_n {
+        // Stage 2: expand to remaining probes (up to 128 total) without re-scoring Stage 1 probes.
+        let (init_r, init_z) = if all_probes.len() > fast_n {
             let (t2, c_t2) = compute_truth(&all_probes[fast_n..]);
             self.build_checks += c_t2;
+            let (sr2, z2_cnt, n2, c_e2) = eval_raw(&codes, &all_probes[fast_n..], &t2, orig_rr);
+            self.build_checks += c_e2;
             truth.extend(t2);
-        }
-        let passes = |r: f64, z: f64| r >= MIN_RECALL && z <= MAX_ZERO_HITS;
-        let (init_r, init_z, c_init) = if all_probes.len() > fast_n {
-            eval(&codes, &all_probes, &truth, orig_rr)
+            finalize(sr1 + sr2, z1_cnt + z2_cnt, n1 + n2)
         } else {
-            (r1, z1, 0)
+            (r1, z1)
         };
-        self.build_checks += c_init;
+        let passes = |r: f64, z: f64| r >= MIN_RECALL && z <= MAX_ZERO_HITS;
         if passes(init_r, init_z) {
             self.codes = Some(codes);
-            return (all_probes.len(), init_r, init_z, None);
+            return (all_probes.len(), init_r, init_z, None, true);
         }
 
         let mut best_q32 = false;
         let mut cur_r = init_r;
         if self.s.code_bits == 8 && self.s.question_bits != 32 {
             codes.qbits = 32;
-            let (r32, z32, c32) = eval(&codes, &all_probes, &truth, orig_rr);
+            let (sr32, z32_cnt, n32, c32) = eval_raw(&codes, &all_probes, &truth, orig_rr);
             self.build_checks += c32;
+            let (r32, z32) = finalize(sr32, z32_cnt, n32);
             if passes(r32, z32) {
                 self.s.question_bits = 32;
                 self.codes = Some(codes);
-                return (all_probes.len(), init_r, init_z, Some("question_bits=32"));
+                return (all_probes.len(), init_r, init_z, Some("question_bits=32"), true);
             }
             if r32 > init_r + 1e-4 {
                 best_q32 = true;
@@ -1991,17 +2025,18 @@ impl Index {
         let mut best_rr200 = false;
         if orig_rr < 200 && ref_slots.len() >= 1_000 && cur_r >= 0.50 {
             codes.qbits = if best_q32 { 32 } else { orig_qbits };
-            let (r200, z200, c200) = eval(&codes, &all_probes, &truth, 200);
+            let (sr200, z200_cnt, n200, c200) = eval_raw(&codes, &all_probes, &truth, 200);
             self.build_checks += c200;
+            let (r200, z200) = finalize(sr200, z200_cnt, n200);
             if passes(r200, z200) {
                 self.s.rerank = 200;
                 if best_q32 {
                     self.s.question_bits = 32;
                     self.codes = Some(codes);
-                    return (all_probes.len(), init_r, init_z, Some("question_bits=32, rerank=200"));
+                    return (all_probes.len(), init_r, init_z, Some("question_bits=32, rerank=200"), true);
                 }
                 self.codes = Some(codes);
-                return (all_probes.len(), init_r, init_z, Some("rerank=200"));
+                return (all_probes.len(), init_r, init_z, Some("rerank=200"), true);
             }
             if r200 > cur_r + 1e-4 {
                 best_rr200 = true;
@@ -2025,14 +2060,14 @@ impl Index {
                 (true, true) => "question_bits=32, rerank=200 (exact walk blocked by max_bytes_per_item)",
                 (true, false) => "question_bits=32 (exact walk blocked by max_bytes_per_item)",
                 (false, true) => "rerank=200 (exact walk blocked by max_bytes_per_item)",
-                (false, false) => "kept coded walk (exact walk blocked by max_bytes_per_item)",
+                (false, false) => "code_bits=0 blocked by max_bytes_per_item (settings unchanged)",
             };
-            return (all_probes.len(), init_r, init_z, Some(note));
+            return (all_probes.len(), init_r, init_z, Some(note), false);
         }
 
         self.s.code_bits = 0;
         self.codes = None;
-        (all_probes.len(), init_r, init_z, Some("code_bits=0 (exact float32 walk)"))
+        (all_probes.len(), init_r, init_z, Some("code_bits=0 (exact float32 walk)"), true)
     }
 
     /// Group the live items into buckets of about `per_bucket` items, for the experimental bucket search
@@ -2200,15 +2235,17 @@ impl Index {
                 if let Some(t0) = t0 {
                     let gap = if r.n > 0 {
                         if l2 {
-                            let g64 = if od[0].is_finite() {
-                                (od[0] as f64).max(0.0).sqrt()
+                            let g64 = if od[0].is_finite() && od[0] > 0.0 {
+                                od[0] as f64
                             } else {
-                                l2_euclid_f64(qrow, self.store.row(oi[0] as usize))
+                                l2sq_f64(qrow, self.store.row(oi[0] as usize))
                             };
                             if let Some(b) = crate::usage::l2_gap_bucket(g64) {
                                 l2g.add(b);
                             }
-                            Some(g64 as f32)
+                            // Leave legacy angular `Usage::gap` empty on L2 so old v2 rollback readers never
+                            // divide squared L2 distances by an angular baseline.
+                            None
                         } else {
                             Some(self.angle_gap(qrow, oi[0] as usize, od[0]))
                         }
@@ -2277,11 +2314,12 @@ impl Index {
     }
 
     /// Metric-aligned distance from a query to its top-1 item for online OOD shift tracking:
-    /// `Cos` uses `1 - cos`, `L2` uses Euclidean distance `sqrt(l2sq)`, and `Ip` uses cosine angle `1 - cos`.
+    /// `Cos` and `Ip` use cosine angle `1 - cos`; `L2` uses squared L2 distance (matching `1 - cos`
+    /// scaling on unit vectors so the shared `ood_ratio = 1.5` threshold is unit-consistent).
     fn angle_gap(&self, q: &[f32], slot: usize, dist: f32) -> f32 {
         match self.metric {
             Metric::Cos => dist, // both scaled to length 1: the distance is already 1 - cosine
-            Metric::L2 => dist.max(0.0).sqrt(),
+            Metric::L2 => dist.max(0.0),
             Metric::Ip => {
                 let x = self.store.row(slot);
                 let qn2_32 = dot(q, q);
@@ -2635,10 +2673,10 @@ impl Index {
     }
 }
 
-/// Zero-allocation accumulator for `Metric::L2` quarter-octave gap buckets during single-query search.
+/// Zero-allocation accumulator for `Metric::L2` quarter-octave gap buckets during single-query or same-bucket search.
 enum L2GapAcc {
     Empty,
-    One(i16),
+    One(i16, u64),
     Many(BTreeMap<i16, u64>),
 }
 
@@ -2646,15 +2684,17 @@ impl L2GapAcc {
     #[inline]
     fn add(&mut self, b: i16) {
         match self {
-            L2GapAcc::Empty => *self = L2GapAcc::One(b),
-            L2GapAcc::One(prev) => {
+            L2GapAcc::Empty => *self = L2GapAcc::One(b, 1),
+            L2GapAcc::One(prev, cnt) if *prev == b => *cnt = cnt.saturating_add(1),
+            L2GapAcc::One(prev, cnt) => {
                 let mut map = BTreeMap::new();
-                *map.entry(*prev).or_insert(0) += 1;
-                *map.entry(b).or_insert(0) += 1;
+                map.insert(*prev, *cnt);
+                map.insert(b, 1);
                 *self = L2GapAcc::Many(map);
             }
             L2GapAcc::Many(map) => {
-                *map.entry(b).or_insert(0) += 1;
+                let e = map.entry(b).or_insert(0);
+                *e = e.saturating_add(1);
             }
         }
     }
@@ -2662,13 +2702,27 @@ impl L2GapAcc {
     fn merge(&mut self, other: Self) {
         match other {
             L2GapAcc::Empty => {}
-            L2GapAcc::One(b) => self.add(b),
+            L2GapAcc::One(b, c) => match self {
+                L2GapAcc::Empty => *self = L2GapAcc::One(b, c),
+                L2GapAcc::One(prev, cnt) if *prev == b => *cnt = cnt.saturating_add(c),
+                L2GapAcc::One(prev, cnt) => {
+                    let mut map = BTreeMap::new();
+                    map.insert(*prev, *cnt);
+                    map.insert(b, c);
+                    *self = L2GapAcc::Many(map);
+                }
+                L2GapAcc::Many(map) => {
+                    let e = map.entry(b).or_insert(0);
+                    *e = e.saturating_add(c);
+                }
+            },
             L2GapAcc::Many(omap) => match self {
                 L2GapAcc::Empty => *self = L2GapAcc::Many(omap),
-                L2GapAcc::One(b) => {
-                    let prev = *b;
+                L2GapAcc::One(b, c) => {
+                    let (prev, cnt) = (*b, *c);
                     let mut map = omap;
-                    *map.entry(prev).or_insert(0) += 1;
+                    let e = map.entry(prev).or_insert(0);
+                    *e = e.saturating_add(cnt);
                     *self = L2GapAcc::Many(map);
                 }
                 L2GapAcc::Many(map) => {
@@ -2684,9 +2738,9 @@ impl L2GapAcc {
     fn merge_into(self, dst: &mut BTreeMap<i16, u64>) {
         match self {
             L2GapAcc::Empty => {}
-            L2GapAcc::One(b) => {
+            L2GapAcc::One(b, c) => {
                 let e = dst.entry(b).or_insert(0);
-                *e = e.saturating_add(1);
+                *e = e.saturating_add(c);
             }
             L2GapAcc::Many(map) => {
                 for (k, v) in map {
@@ -2698,9 +2752,9 @@ impl L2GapAcc {
     }
 }
 
-/// Overflow-safe Euclidean distance computed in `f64` before taking `sqrt`.
+/// Overflow/underflow-safe squared L2 distance computed in `f64`.
 #[cold]
-fn l2_euclid_f64(a: &[f32], b: &[f32]) -> f64 {
+fn l2sq_f64(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
         .zip(b)
         .map(|(&x, &y)| {
@@ -2709,7 +2763,6 @@ fn l2_euclid_f64(a: &[f32], b: &[f32]) -> f64 {
         })
         .sum::<f64>()
         .max(0.0)
-        .sqrt()
 }
 
 /// Randomized SipHash of a finite f32 vector (treating `-0.0` identically to `+0.0`).
@@ -2953,7 +3006,11 @@ mod tests {
             assert!(u.rechecks > 9 * 50 && u.rechecks <= 79 * 50);
             assert_eq!(u.bins.iter().sum::<u64>(), 70);
             assert_eq!(u.time.iter().sum::<u64>(), 79);
-            assert_eq!(u.gap.iter().sum::<u64>(), 79);
+            if metric != Metric::L2 {
+                assert_eq!(u.gap.iter().sum::<u64>(), 79);
+            } else {
+                assert_eq!(u.gap.iter().sum::<u64>(), 0, "L2 stores Euclidean gaps in l2_gap, not angular Usage::gap");
+            }
             let r = a.usage_report();
             assert!(r.unlike_items.unwrap() > 0.0 && r.typical_ms.unwrap() > 0.0);
             a.reset_usage();

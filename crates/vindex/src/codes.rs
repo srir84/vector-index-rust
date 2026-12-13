@@ -273,6 +273,7 @@ impl Codes {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn prepare_search(&self, q: &[f32], out: &mut Prepared) {
         self.prepare(q, out);
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -378,7 +379,7 @@ impl Codes {
     }
 
     /// `distance(p, slot)` for several copies at once, each to the last bit as `distance` gives it.
-    #[inline]
+    #[inline(always)]
     pub fn distance_n<const N: usize>(&self, p: &Prepared, slots: [usize; N]) -> [f32; N] {
         if !p.use_f64 {
             let dots = self.sums_f32(p, slots.map(|u| self.row(u)));

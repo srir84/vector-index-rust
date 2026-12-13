@@ -105,7 +105,7 @@ pub(crate) fn l2_gap_bucket(v: f64) -> Option<i16> {
 
 /// Median of a sparse quarter-octave `l2_gap` histogram (log-uniform interpolation within the median bucket).
 pub(crate) fn l2_gap_median(h: &BTreeMap<i16, u64>) -> Option<f64> {
-    let total: u64 = h.values().copied().fold(0u64, u64::saturating_add);
+    let total: u128 = h.values().map(|&c| c as u128).sum();
     if total == 0 {
         return None;
     }
@@ -128,7 +128,7 @@ pub(crate) fn l2_gap_median(h: &BTreeMap<i16, u64>) -> Option<f64> {
 /// The value below which a share `q` of the counts lies, reading the histogram as even on a log scale inside
 /// each bucket.
 fn quantile(h: &[u64], first: f64, q: f64) -> Option<f64> {
-    let total: u64 = h.iter().sum();
+    let total: u128 = h.iter().map(|&c| c as u128).sum();
     if total == 0 {
         return None;
     }

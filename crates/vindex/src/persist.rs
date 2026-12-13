@@ -618,8 +618,19 @@ fn validate_monitor(m: &MonitorIn) -> Result<()> {
     if m.usage.fixed > m.usage.questions {
         return Err(Error("usage.json: fixed question count exceeds total questions".into()));
     }
-    if m.l2_gap.len() > 4096 {
-        return Err(Error(format!("usage.json: {} l2_gap buckets exceeds limit of 4096", m.l2_gap.len())));
+    if m.usage.time.iter().map(|&c| c as u128).sum::<u128>() > u64::MAX as u128
+        || m.usage.gap.iter().map(|&c| c as u128).sum::<u128>() > u64::MAX as u128
+    {
+        return Err(Error("usage.json: histogram total overflows u64".into()));
+    }
+    // Every positive finite f32 squared L2 distance has quarter-octave bucket in -1100..=1100 (plus i16::MIN for 0.0).
+    for &k in m.l2_gap.keys() {
+        if k != i16::MIN && !(-1100..=1100).contains(&k) {
+            return Err(Error(format!("usage.json: l2_gap bucket {k} out of valid finite range")));
+        }
+    }
+    if m.l2_gap.values().map(|&c| c as u128).sum::<u128>() > u64::MAX as u128 {
+        return Err(Error("usage.json: l2_gap histogram total overflows u64".into()));
     }
     if let Some(g) = m.item_gap_l2 {
         if !g.is_finite() || g < 0.0 {
@@ -1000,12 +1011,12 @@ impl Index {
         };
 
         // Closed-form peak RAM budget check BEFORE allocating any large buffer.
+        let mut mem_est = 0usize;
         if let Some(budget) = opts.max_memory_bytes {
-            let mut est = 0usize;
             let mut add = |b: usize| -> Result<()> {
-                est = est.checked_add(b).ok_or_else(|| Error("load memory estimate overflows".into()))?;
-                if est > budget {
-                    return Err(Error(format!("load requires ~{est} bytes, exceeding max_memory_bytes ({budget})")));
+                mem_est = mem_est.checked_add(b).ok_or_else(|| Error("load memory estimate overflows".into()))?;
+                if mem_est > budget {
+                    return Err(Error(format!("load requires ~{mem_est} bytes, exceeding max_memory_bytes ({budget})")));
                 }
                 Ok(())
             };
@@ -1195,17 +1206,26 @@ impl Index {
                     let mut m: MonitorIn = serde_json::from_slice(&text).map_err(|e| Error(format!("usage.json: {e}")))?;
                     validate_monitor(&m)?;
                     let q_count = m.checked.len().checked_mul(d).ok_or_else(|| Error("usage.json: checked_q size overflows".into()))?;
-                    let q: Vec<f32> = OpenFile::open(dir, "checked_q.f32", q_count, 4)?.read_vec(q_count)?;
-                    crate::index::check_finite(&q, "checked_q.f32")?;
+                    let q_bytes = q_count.checked_mul(4).ok_or_else(|| Error("usage.json: checked_q bytes overflow".into()))?;
+                    if let Some(budget) = opts.max_memory_bytes {
+                        let total = mem_est.checked_add(q_bytes).ok_or_else(|| Error("load memory estimate overflows".into()))?;
+                        if total > budget {
+                            return Err(Error(format!("load requires ~{total} bytes (with checked_q.f32), exceeding max_memory_bytes ({budget})")));
+                        }
+                    }
+                    let mut f_checked = OpenFile::open(dir, "checked_q.f32", q_count, 4)?;
                     let default_epoch = m.spot_checks.table_epoch;
-                    for (rec, row) in m.checked.iter().zip(q.chunks_exact(d)) {
+                    for rec in &m.checked {
                         let effort = match (rec.target, rec.list) {
                             (Some(t), None) => Effort::Target(t),
                             (None, Some(l)) => Effort::List(l),
                             _ => return Err(Error("usage.json: a checked question needs a target or a list size".into())),
                         };
+                        let mut row = try_vec_zeroed(d, 0.0f32, "checked_q.f32")?;
+                        f_checked.file.read_exact(as_bytes_mut(&mut row)).map_err(io)?;
+                        crate::index::check_finite(&row, "checked_q.f32")?;
                         m.spot_checks.window.push_back(crate::audit::Checked {
-                            q: row.to_vec(),
+                            q: row,
                             effort,
                             k: rec.k,
                             correct: rec.correct,
