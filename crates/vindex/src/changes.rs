@@ -238,8 +238,21 @@ impl Index {
         }
     }
 
-    /// The start moves to the deleted item's first alive neighbour (or, failing that, any alive item).
+    /// The start moves to the deleted item's first alive neighbour (or, failing that, any alive item),
+    /// preferring nonzero rows on directional metrics (`Cos`/`Ip`). When the deleted start was already
+    /// zero (e.g. an all-zero directional index), skips the linear scan to avoid `O(n^2 * d)` work.
     fn move_start(&mut self, u: u32) {
+        let nonzero = |w: u32| self.metric == Metric::L2 || self.store.row(w as usize).iter().any(|&v| v != 0.0);
+        if let Some(&w) = self.graph.links(u as usize).iter().find(|&&w| w != u && self.graph.is_alive(w as usize) && nonzero(w)) {
+            self.start = w;
+            return;
+        }
+        if nonzero(u) {
+            if let Some(w) = (0..self.n_used as u32).find(|&w| w != u && self.graph.is_alive(w as usize) && nonzero(w)) {
+                self.start = w;
+                return;
+            }
+        }
         if let Some(&w) = self.graph.links(u as usize).iter().find(|&&w| w != u && self.graph.is_alive(w as usize)) {
             self.start = w;
             return;
@@ -257,6 +270,26 @@ impl Index {
             return Err(Error(format!("no item with id {id}")));
         };
         self.ensure_flipped();
+        // If `u` belongs to an exact-duplicate group, capture its alive bit-identical neighbors and
+        // direct predecessors before `delete_repair` so neither bounded-pool misses nor `0.0 <= 0.0`
+        // occlusion can sever the duplicate ring. (Zero scan on clean non-duplicate graphs.)
+        let dup_nbrs: Vec<u32> = {
+            let u_row = self.store.row(u as usize);
+            self.graph
+                .links(u as usize)
+                .iter()
+                .copied()
+                .filter(|&w| w != u && self.graph.is_alive(w as usize) && crate::index::rows_bit_equal(u_row, self.store.row(w as usize)))
+                .collect()
+        };
+        let dup_preds: Vec<u32> = if !dup_nbrs.is_empty() {
+            (0..self.n_used)
+                .filter(|&w| w as u32 != u && self.graph.is_alive(w) && self.graph.links(w).contains(&u))
+                .map(|w| w as u32)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if u == self.start {
             self.move_start(u);
         }
@@ -266,6 +299,39 @@ impl Index {
         let checks = delete_repair(&mut self.graph, &sp, self.start, u, l, r, alpha, nr, self.s.repair, &mut ls);
         self.link_scratch = ls;
         self.change_checks += checks;
+        if !dup_nbrs.is_empty() {
+            // Splice every former predecessor of `u` to the ring successor (last duplicate neighbor) and
+            // chain `u`'s duplicate neighbors together so every path `pred -> u -> dup_nbr` stays intact.
+            let ring_succ = *dup_nbrs.last().unwrap();
+            let slots = self.graph.slots;
+            let mut ensure_edge = |src: u32, dst: u32| {
+                if src == dst || slots == 0 || !self.graph.is_alive(src as usize) || !self.graph.is_alive(dst as usize) {
+                    return;
+                }
+                let base = src as usize * slots;
+                let deg = self.graph.deg[src as usize] as usize;
+                let links = &mut self.graph.nbrs[base..base + deg];
+                if links.contains(&dst) {
+                    return;
+                }
+                if let Some(pos) = links.iter().position(|&x| x == u) {
+                    links[pos] = dst;
+                } else if deg < slots {
+                    self.graph.nbrs[base + deg] = dst;
+                    self.graph.deg[src as usize] = (deg + 1) as u32;
+                } else {
+                    self.graph.nbrs[base + deg - 1] = dst;
+                }
+            };
+            for &pred in &dup_preds {
+                ensure_edge(pred, ring_succ);
+            }
+            if dup_nbrs.len() >= 2 {
+                for w in 0..dup_nbrs.len() {
+                    ensure_edge(dup_nbrs[w], dup_nbrs[(w + 1) % dup_nbrs.len()]);
+                }
+            }
+        }
         self.ext[u as usize] = NO_ID;
         self.pending_free.push(u);
         if count_change {

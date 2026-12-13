@@ -473,12 +473,17 @@ impl OpenFile {
 }
 
 /// usage.json: the usage counters, the spot checks' counts, and the spot-checked questions (their numbers are in
-/// checked_q.f32, in the same order).
+/// checked_q.f32, in the same order). Optional L2 telemetry fields (`l2_gap`, `item_gap_l2`) are omitted when empty
+/// so older v2 readers silently ignore them on rollback.
 #[derive(serde::Serialize)]
 struct MonitorOut<'a> {
     usage: &'a Usage,
     spot_checks: &'a SpotChecks,
     checked: Vec<CheckedRec>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    l2_gap: &'a std::collections::BTreeMap<i16, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_gap_l2: Option<f32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -487,6 +492,10 @@ struct MonitorIn {
     spot_checks: SpotChecks,
     #[serde(default)]
     checked: Vec<CheckedRec>,
+    #[serde(default)]
+    l2_gap: std::collections::BTreeMap<i16, u64>,
+    #[serde(default)]
+    item_gap_l2: Option<f32>,
 }
 
 /// A spot-checked question without its numbers. Exactly one of `target` and `list` is set.
@@ -609,6 +618,14 @@ fn validate_monitor(m: &MonitorIn) -> Result<()> {
     if m.usage.fixed > m.usage.questions {
         return Err(Error("usage.json: fixed question count exceeds total questions".into()));
     }
+    if m.l2_gap.len() > 4096 {
+        return Err(Error(format!("usage.json: {} l2_gap buckets exceeds limit of 4096", m.l2_gap.len())));
+    }
+    if let Some(g) = m.item_gap_l2 {
+        if !g.is_finite() || g < 0.0 {
+            return Err(Error(format!("usage.json: invalid item_gap_l2 {g:?}")));
+        }
+    }
     if m.spot_checks.sums.len() > 10_000 {
         return Err(Error(format!("usage.json: {} effort labels exceeds limit of 10000", m.spot_checks.sums.len())));
     }
@@ -695,7 +712,7 @@ impl Index {
         }
         // Snapshot monitor + calibrated effort together under lock, then serialize JSON outside the lock
         // so searches are never stalled by pretty-printing `usage.json`.
-        let (calib_snap, usage_snap, spot_snap, checked_recs, checked_q) = {
+        let (calib_snap, usage_snap, l2_gap_snap, spot_snap, checked_recs, checked_q) = {
             let m = self.monitor();
             let calib_snap = self.calibrated();
             let kept: Vec<&crate::audit::Checked> = m
@@ -741,12 +758,15 @@ impl Index {
                 pending: Vec::new(),
                 window: Default::default(),
             };
-            (calib_snap, m.usage.clone(), spot_snap, checked_recs, checked_q)
+            (calib_snap, m.usage.clone(), m.l2_gap.clone(), spot_snap, checked_recs, checked_q)
         };
+        let item_gap_l2 = (self.metric == Metric::L2).then(|| self.cached_item_gap()).flatten();
         let usage_json = serde_json::to_vec_pretty(&MonitorOut {
             usage: &usage_snap,
             spot_checks: &spot_snap,
             checked: checked_recs,
+            l2_gap: &l2_gap_snap,
+            item_gap_l2,
         })
         .map_err(|e| Error(format!("usage.json: {e}")))?;
 
@@ -780,8 +800,10 @@ impl Index {
         if self.s.repair != Repair::Occlude {
             extras.push(("repair", repair_str(self.s.repair).to_string()));
         }
-        if let Some(g) = self.cached_item_gap() {
-            extras.push(("item_gap", format!("{g:?}")));
+        if self.metric != Metric::L2 {
+            if let Some(g) = self.cached_item_gap() {
+                extras.push(("item_gap", format!("{g:?}")));
+            }
         }
         if self.generation != self.changes {
             extras.push(("generation", self.generation.to_string()));
@@ -1142,9 +1164,13 @@ impl Index {
         } else {
             generation
         };
-        let item_gap_cached = if let Some((_, v)) = extras.iter().find(|(k, _)| k == "item_gap") {
-            let g: f32 = v.parse().map_err(|_| Error(format!("meta.bin: item_gap {v:?} is not a number")))?;
-            (g > 0.0 && g.is_finite()).then_some((g, generation))
+        let item_gap_meta = if metric != Metric::L2 {
+            if let Some((_, v)) = extras.iter().find(|(k, _)| k == "item_gap") {
+                let g: f32 = v.parse().map_err(|_| Error(format!("meta.bin: item_gap {v:?} is not a number")))?;
+                (g > 0.0 && g.is_finite()).then_some((g, generation))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1159,10 +1185,10 @@ impl Index {
                 }
             }
         };
-        let (monitor, table_epoch) = {
+        let (monitor, table_epoch, item_gap_l2) = {
             let up = dir.join("usage.json");
             match fs::symlink_metadata(&up) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Monitor::default(), 0u64),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Monitor::default(), 0u64, None),
                 Err(e) => return Err(Error(format!("usage.json: {e}"))),
                 Ok(_) => {
                     let text = read_bounded(&up, "usage.json")?;
@@ -1190,10 +1216,17 @@ impl Index {
                         });
                     }
                     let ep = m.spot_checks.table_epoch;
-                    (Monitor { usage: m.usage, spot: m.spot_checks }, ep)
+                    let l2_gap = if metric == Metric::L2 { m.l2_gap } else { Default::default() };
+                    let gap_l2 = if metric == Metric::L2 {
+                        m.item_gap_l2.filter(|&g| g > 0.0 && g.is_finite()).map(|g| (g, generation))
+                    } else {
+                        None
+                    };
+                    (Monitor { usage: m.usage, spot: m.spot_checks, l2_gap }, ep, gap_l2)
                 }
             }
         };
+        let item_gap_cached = if metric == Metric::L2 { item_gap_l2 } else { item_gap_meta };
         // For legacy flat folders (without immutable snap-<tag>/ directories), verify meta.bin didn't change mid-load.
         if !is_snapshot {
             let meta_after = read_bounded(&dir.join("meta.bin"), "meta.bin")?;
@@ -1229,6 +1262,7 @@ impl Index {
             monitor: Mutex::new(monitor),
             item_gap: Mutex::new(item_gap_cached),
             tuning,
+            build_health: None,
             #[cfg(feature = "research")]
             buckets: None,
             progress: Arc::default(),

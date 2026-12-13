@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 
 use crate::graph::Graph;
-use crate::metric::dot;
+use crate::metric::{dot, Metric};
 use crate::prune::{prune, BuildSpace, PruneScratch};
 use crate::rng::Rng;
 use crate::store::Store;
@@ -11,10 +11,19 @@ use crate::store::Store;
 /// How many questions and items the "do questions look unlike items?" test samples.
 pub const SAMPLE: usize = 256;
 
-/// The test: median angle distance from a sampled training question to its nearest item, over the median
+/// The test: median distance from a sampled training question to its nearest item, over the median
 /// from a sampled item to its nearest other item (about 1.0 when questions look like items).
-/// Returns (ratio, the items' median, checks made).
-pub fn questions_unlike_items(store: &Store, alive: &[u32], train_q: &[f32], dim: usize, seed: u64) -> (f32, f32, u64) {
+/// Uses Euclidean distance (`sqrt(l2sq)`) for `Metric::L2` and cosine angle (`1 - cos`) for `Cos`/`Ip`.
+/// Returns `(ratio, the items' median, checks made)`; if `gap == 0` (e.g. duplicate-heavy data),
+/// returns `(1.0, 0.0, checks)` so duplicates never trigger a spurious OOD explosion.
+pub fn questions_unlike_items(
+    store: &Store,
+    alive: &[u32],
+    train_q: &[f32],
+    dim: usize,
+    metric: Metric,
+    seed: u64,
+) -> (f32, f32, u64) {
     let nq = train_q.len() / dim;
     if alive.len() < 2 || nq == 0 {
         return (1.0, 0.0, 0);
@@ -22,27 +31,70 @@ pub fn questions_unlike_items(store: &Store, alive: &[u32], train_q: &[f32], dim
     let mut rng = Rng::new(seed);
     let qs = rng.sample(nq, SAMPLE.min(nq));
     let its = rng.sample(alive.len(), SAMPLE.min(alive.len()));
-    let inv_norm = inv_norms(store, alive);
-    let mut dq: Vec<f32> =
-        qs.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, &train_q[i * dim..(i + 1) * dim], None)).collect();
-    let mut di: Vec<f32> =
-        its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
     let checks = ((qs.len() + its.len()) * alive.len()) as u64;
+    let (mut dq, mut di): (Vec<f32>, Vec<f32>) = if metric == Metric::L2 {
+        (
+            qs.par_iter().map(|&i| nearest_l2(store, alive, &train_q[i * dim..(i + 1) * dim], None)).collect(),
+            its.par_iter().map(|&i| nearest_l2(store, alive, store.row(alive[i] as usize), Some(i))).collect(),
+        )
+    } else {
+        let inv_norm = inv_norms(store, alive);
+        (
+            qs.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, &train_q[i * dim..(i + 1) * dim], None)).collect(),
+            its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect(),
+        )
+    };
     let gap = median(&mut di);
-    (median(&mut dq) / gap.max(1e-12), gap, checks)
+    if !(gap > 0.0 && gap.is_finite()) {
+        return (1.0, 0.0, checks);
+    }
+    let q_med = median(&mut dq);
+    let ratio = if q_med.is_finite() { (q_med as f64 / gap as f64) as f32 } else { 1.0 };
+    (ratio, gap, checks)
 }
 
-/// The second half of the test alone: the median angle distance from a sampled item to its nearest other item,
-/// for indexes built without the test (the usage stats compare questions with it). Returns (median, checks made).
-pub fn items_gap(store: &Store, alive: &[u32], seed: u64) -> (f32, u64) {
+/// The second half of the test alone: the median nearest-neighbor distance among sampled items
+/// (Euclidean for `Metric::L2`, cosine angle for `Cos`/`Ip`). Returns `(median, checks made)`.
+pub fn items_gap(store: &Store, alive: &[u32], metric: Metric, seed: u64) -> (f32, u64) {
     if alive.len() < 2 {
         return (0.0, 0);
     }
     let its = Rng::new(seed).sample(alive.len(), SAMPLE.min(alive.len()));
-    let inv_norm = inv_norms(store, alive);
-    let mut di: Vec<f32> =
-        its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect();
+    let mut di: Vec<f32> = if metric == Metric::L2 {
+        its.par_iter().map(|&i| nearest_l2(store, alive, store.row(alive[i] as usize), Some(i))).collect()
+    } else {
+        let inv_norm = inv_norms(store, alive);
+        its.par_iter().map(|&i| nearest_angle(store, alive, &inv_norm, store.row(alive[i] as usize), Some(i))).collect()
+    };
     (median(&mut di), (its.len() * alive.len()) as u64)
+}
+
+/// Euclidean distance (`sqrt(l2sq)`) to the nearest item (skipping position `skip`), using an `f64`
+/// fallback before taking `sqrt` when `f32` squared L2 overflows on large finite coordinates (`>= 1e19`).
+fn nearest_l2(store: &Store, alive: &[u32], v: &[f32], skip: Option<usize>) -> f32 {
+    let mut best = f64::INFINITY;
+    for (i, &u) in alive.iter().enumerate() {
+        if Some(i) == skip {
+            continue;
+        }
+        let row = store.row(u as usize);
+        let d2_32 = Metric::L2.distance(v, row);
+        let d2 = if d2_32.is_finite() {
+            d2_32 as f64
+        } else {
+            v.iter()
+                .zip(row)
+                .map(|(&a, &b)| {
+                    let t = a as f64 - b as f64;
+                    t * t
+                })
+                .sum::<f64>()
+        };
+        if d2 < best {
+            best = d2;
+        }
+    }
+    if best.is_finite() { best.max(0.0).sqrt() as f32 } else { f32::INFINITY }
 }
 
 fn inv_norms(store: &Store, alive: &[u32]) -> Vec<f64> {

@@ -230,12 +230,14 @@ impl Codes {
             out.qn2 = 0.0;
             out.use_f64 = !c32.is_finite();
         }
+        // Guard against f32 accumulator/offset overflow across all query widths (32, 16, 8).
+        let worst_sum = top * self.levels() as f64 * self.dim.max(1) as f64;
+        if out.c.abs() + worst_sum > (f32::MAX as f64) * 0.5 || !worst_sum.is_finite() {
+            out.use_f64 = true;
+        }
         if self.qbits == 32 {
             out.scale = 1.0;
             out.scale_f32 = 1.0;
-            if top * 255.0 * self.dim.max(1) as f64 > (f32::MAX as f64) * 0.5 {
-                out.use_f64 = true;
-            }
             return;
         }
         // Integer query quantization: keep worst-case `dim`-element dot sum strictly inside `i32`.

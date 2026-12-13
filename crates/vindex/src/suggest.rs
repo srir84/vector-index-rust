@@ -56,7 +56,7 @@ impl Index {
         }
 
         // real questions unlike the items while question links are off (uses cached baseline only; never scans)
-        let use_report = self.usage().report(self.cached_item_gap());
+        let use_report = self.usage_report_with_gap(self.cached_item_gap());
         if let Some(u) = use_report.unlike_items {
             if !links_on && self.s.question_links != Switch::Off && u > self.s.ood_ratio as f64 {
                 out.push(note(
@@ -94,18 +94,70 @@ impl Index {
             ));
         }
 
-        // accuracy below a target (emits alert when below target before auto-relearn can run, or when auto-relearn is off)
+        // cached build-time structural & quantization health (zero graph or vector scans)
+        if let Some(h) = &self.build_health {
+            if h.generation == self.generation && h.live_items > 0 && h.unreachable.saturating_mul(100) > h.live_items {
+                out.push(note(
+                    "Some indexed items are unreachable from the graph entry point.".into(),
+                    format!(
+                        "{} of {} items ({:.1}%) had no directed path from start after build.",
+                        h.unreachable,
+                        h.live_items,
+                        100.0 * h.unreachable as f64 / h.live_items as f64,
+                    ),
+                ));
+            }
+            if let Some(action) = h.codec_fallback {
+                out.push(note(
+                    format!("Day-0 quantization self-check switched walk scorer to {action}."),
+                    format!(
+                        "Initial coded shortlist measured {:.1}% recall ({:.1}% zero-hit) across {} distinct probes; \
+                         switched automatically to preserve accuracy.",
+                        100.0 * h.initial_codec_recall,
+                        100.0 * h.initial_codec_zero_hits,
+                        h.codec_probes,
+                    ),
+                ));
+            }
+        }
+
+        // accuracy below a target (or low measured fixed-list recall on Day 0)
         let spot = self.spot_report();
         let checked_len = self.monitor().spot.window.len();
         for e in &spot.estimates {
-            let t = crate::audit::parse_target_label(&e.label);
-            if let (Some(t), Some(m)) = (t, e.margin) {
-                if t - e.accuracy > m && (checked_len < RELEARN_MIN || self.s.relearn_every == 0) {
+            if let Some(t) = crate::audit::parse_target_label(&e.label) {
+                if let Some(m) = e.margin {
+                    if t - e.accuracy > m {
+                        let extra = if checked_len < RELEARN_MIN {
+                            format!("relearning requires at least {RELEARN_MIN}")
+                        } else if self.s.relearn_every == 0 {
+                            "automatic relearning is disabled".to_string()
+                        } else {
+                            "accuracy remains below target after monitoring".to_string()
+                        };
+                        out.push(note(
+                            format!("Accuracy is below its {:.0}% target ({}).", 100.0 * t, e.label),
+                            format!(
+                                "Spot checks found {:.1}% ± {:.1}% ({} checked queries; {extra}).",
+                                100.0 * e.accuracy,
+                                100.0 * m,
+                                e.questions,
+                            ),
+                        ));
+                    }
+                }
+            } else if e.label.starts_with("list ") && e.questions >= 20 {
+                let upper = e.accuracy + e.margin.unwrap_or(0.0);
+                if upper < 0.85 {
                     out.push(note(
-                        format!("Accuracy is below its {:.0}% target.", 100.0 * t),
-                        format!("Spot checks found {:.1}% ± {:.1}% ({} checked queries so far; \
-                                 relearning requires at least {RELEARN_MIN}).",
-                                100.0 * e.accuracy, 100.0 * m, checked_len),
+                        format!("Measured recall is low on fixed-effort search ({}).", e.label),
+                        format!(
+                            "Spot checks found {:.1}%{} over {} audited queries; increase list_size, \
+                             call adapt_queries(), or check code_bits=0 if vectors have extreme outliers.",
+                            100.0 * e.accuracy,
+                            e.margin.map_or(String::new(), |m| format!(" ± {:.1}%", 100.0 * m)),
+                            e.questions,
+                        ),
                     ));
                 }
             }
