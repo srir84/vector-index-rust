@@ -133,6 +133,21 @@ impl Codes {
         }
     }
 
+    /// Resize slot capacity up or down (used by `compact()` after live slots are packed into `0..live`).
+    pub fn resize_to(&mut self, capacity: usize) {
+        let rb = self.row_bytes();
+        let target = capacity * rb;
+        let shrinking = target < self.data.len();
+        self.data.resize(target, 0);
+        if self.metric == Metric::L2 {
+            self.norm2.resize(capacity, 0.0);
+        }
+        if shrinking {
+            self.data.shrink_to_fit();
+            self.norm2.shrink_to_fit();
+        }
+    }
+
     /// Encode `x` into slot `slot`. Rounds half to even, like numpy's `rint`.
     pub fn set(&mut self, slot: usize, x: &[f32]) {
         let (d, rb, levels, bits) = (self.dim, self.row_bytes(), self.levels(), self.bits);

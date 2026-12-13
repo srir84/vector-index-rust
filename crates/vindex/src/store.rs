@@ -105,6 +105,17 @@ impl Store {
         }
     }
 
+    pub fn resize_to(&mut self, capacity: usize) {
+        if let Store::Ram { dim, data } = self {
+            let target = capacity * *dim;
+            let shrinking = target < data.len();
+            data.resize(target, 0.0);
+            if shrinking {
+                data.shrink_to_fit();
+            }
+        }
+    }
+
     pub fn is_mapped(&self) -> bool {
         matches!(self, Store::Mapped { .. })
     }

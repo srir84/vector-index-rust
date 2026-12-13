@@ -60,7 +60,8 @@ impl Index {
                 }
             }
         }
-        order.extend((0..n as u32).filter(|&u| !seen[u as usize]));
+        order.extend((0..n as u32).filter(|&u| !seen[u as usize] && self.graph.is_alive(u as usize)));
+        order.extend((0..n as u32).filter(|&u| !seen[u as usize] && !self.graph.is_alive(u as usize)));
         let mut new_of = vec![0u32; n];
         for (new, &old) in order.iter().enumerate() {
             new_of[old as usize] = new as u32;
@@ -88,6 +89,7 @@ impl Index {
             for v in &mut self.graph.nbrs[u * s..u * s + k] {
                 *v = new_of[*v as usize];
             }
+            self.graph.nbrs[u * s + k..(u + 1) * s].fill(0);
         }
         if let Some(c) = &mut self.codes {
             let rb = c.row_bytes();
