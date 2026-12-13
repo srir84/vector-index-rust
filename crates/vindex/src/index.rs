@@ -1602,7 +1602,7 @@ impl Index {
     /// wire each duplicate group into a directed ring, ensure an exact-zero `Metric::Ip` row is linked from
     /// `start` when present, and bridge any remaining disconnected components via spanning-tree-protected BFS.
     /// Returns `(class_of, class_reps, remaining_unreachable)`.
-    fn repair_duplicates_and_reachability(&mut self) -> (Vec<u32>, Vec<u32>, usize) {
+    pub(crate) fn repair_duplicates_and_reachability(&mut self) -> (Vec<u32>, Vec<u32>, usize) {
         let n = self.n_used;
         if n == 0 {
             return (Vec::new(), Vec::new(), 0);
@@ -1782,11 +1782,13 @@ impl Index {
         };
         mark_component(self.start, u32::MAX, &self.graph, &mut seen, &mut tree_parent, &mut reachable, &mut queue);
 
+        let mut any_unreached = false;
         if !reachable.is_empty() {
             for u in 0..n {
                 if !self.graph.is_alive(u) || seen[u] {
                     continue;
                 }
+                any_unreached = true;
                 let u32_id = u as u32;
                 let u_row = self.store.row(u);
                 let step = (reachable.len() / 32).max(1);
@@ -1817,6 +1819,10 @@ impl Index {
                 }
             }
         }
+        // If the initial BFS already visited every alive slot without modifying any edge, skip the second BFS.
+        if !any_unreached {
+            return 0;
+        }
 
         // Fresh verification BFS from `start` so the returned unreachable count can never lie.
         seen.fill(false);
@@ -1840,7 +1846,7 @@ impl Index {
     /// Progressive 2-stage sampling: evaluates 32 distinct-class probes first (fast-exiting on clean data) and
     /// expands to 128 probes only if ambiguous or failing without re-evaluating the first 32 probes.
     /// Returns `(probes_used, initial_recall, initial_zero_hits, fallback_label, codec_repaired)`.
-    fn check_codec_fidelity(&mut self, class_of: &[u32], mut class_reps: Vec<u32>) -> (usize, f64, f64, Option<&'static str>, bool) {
+    pub(crate) fn check_codec_fidelity(&mut self, class_of: &[u32], mut class_reps: Vec<u32>) -> (usize, f64, f64, Option<&'static str>, bool) {
         const FAST_PROBES: usize = 32;
         const MAX_PROBES: usize = 128;
         const MAX_REF: usize = 16_384;

@@ -99,7 +99,14 @@ impl Index {
             }
         }
         permute_rows(&mut self.ext, 1, &order);
-        self.slot_of = (0..n).filter(|&u| self.graph.is_alive(u) && self.ext[u] != NO_ID).map(|u| (self.ext[u], u as u32)).collect();
+        let live_cap = self.slot_of.len();
+        let mut slot_of = std::collections::HashMap::with_capacity(live_cap);
+        for u in 0..n {
+            if self.graph.is_alive(u) && self.ext[u] != NO_ID {
+                slot_of.insert(self.ext[u], u as u32);
+            }
+        }
+        self.slot_of = slot_of;
         for f in self.free.iter_mut().chain(self.pending_free.iter_mut()) {
             *f = new_of[*f as usize];
         }

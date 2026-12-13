@@ -1,10 +1,11 @@
 //! Incremental mutations: add, delete with immediate neighbor repair, and in-place-ID updates.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::build::{back_links, out_links_batch, out_links_one, LinkScratch};
 use crate::graph::Graph;
-use crate::index::{space_of, Error, Index, Repair, Result, NO_ID};
+use crate::index::{space_of, BuildHealth, Error, Index, Repair, Result, Tune, NO_ID};
 use crate::metric::{normalize, Metric};
 use crate::prune::{prune, BuildSpace, PruneScratch};
 use crate::score::BuildScore;
@@ -289,6 +290,48 @@ impl Index {
     }
 
     fn delete_inner(&mut self, id: u64, count_change: bool) -> Result<u32> {
+        self.delete_one(id, count_change, true, None)
+    }
+
+    fn collect_batch_dup_preds(&self, del_slots: &[u32]) -> HashMap<u32, Vec<u32>> {
+        let del_set: HashSet<u32> = del_slots.iter().copied().collect();
+        let mut dup_targets: HashSet<u32> = HashSet::new();
+        for &u in del_slots {
+            let u_row = self.store.row(u as usize);
+            if self.graph.links(u as usize).iter().any(|&w| {
+                w != u
+                    && !del_set.contains(&w)
+                    && self.graph.is_alive(w as usize)
+                    && crate::index::rows_bit_equal(u_row, self.store.row(w as usize))
+            }) {
+                dup_targets.insert(u);
+            }
+        }
+        let mut preds: HashMap<u32, Vec<u32>> = HashMap::new();
+        if dup_targets.is_empty() {
+            return preds;
+        }
+        for w in 0..self.n_used {
+            let w32 = w as u32;
+            if !self.graph.is_alive(w) || del_set.contains(&w32) {
+                continue;
+            }
+            for &t in self.graph.links(w) {
+                if dup_targets.contains(&t) {
+                    preds.entry(t).or_default().push(w32);
+                }
+            }
+        }
+        preds
+    }
+
+    fn delete_one(
+        &mut self,
+        id: u64,
+        count_change: bool,
+        repair_reachability: bool,
+        batch_dup_preds: Option<&HashMap<u32, Vec<u32>>>,
+    ) -> Result<u32> {
         if matches!(self.store, Store::Mapped { .. }) {
             return Err(Error("the full numbers are on SSD (read-only); load with numbers=\"ram\" to change items".into()));
         }
@@ -308,13 +351,17 @@ impl Index {
                 .filter(|&w| w != u && self.graph.is_alive(w as usize) && crate::index::rows_bit_equal(u_row, self.store.row(w as usize)))
                 .collect()
         };
-        let dup_preds: Vec<u32> = if !dup_nbrs.is_empty() {
-            (0..self.n_used)
+        let owned_preds: Vec<u32>;
+        let dup_preds: &[u32] = if dup_nbrs.is_empty() {
+            &[]
+        } else if let Some(map) = batch_dup_preds {
+            map.get(&u).map_or(&[], Vec::as_slice)
+        } else {
+            owned_preds = (0..self.n_used)
                 .filter(|&w| w as u32 != u && self.graph.is_alive(w) && self.graph.links(w).contains(&u))
                 .map(|w| w as u32)
-                .collect()
-        } else {
-            Vec::new()
+                .collect();
+            &owned_preds
         };
         if u == self.start {
             self.move_start(u);
@@ -329,8 +376,7 @@ impl Index {
         if !dup_nbrs.is_empty() {
             // Splice every former predecessor of `u` to the ring successor (last duplicate neighbor) and
             // chain `u`'s duplicate neighbors together without blindly overwriting live edges, then run
-            // spanning-tree-protected reachability repair so neither splicing nor delete_repair can
-            // disconnect any surviving item on duplicate-heavy graphs.
+            // spanning-tree-protected reachability repair (deferred to batch end during `delete_batch`).
             let ring_succ = *dup_nbrs.last().unwrap();
             let slots = self.graph.slots;
             let mut ensure_edge = |src: u32, dst: u32| {
@@ -352,7 +398,7 @@ impl Index {
                     self.graph.nbrs[base + pos] = dst;
                 }
             };
-            for &pred in &dup_preds {
+            for &pred in dup_preds {
                 ensure_edge(pred, ring_succ);
             }
             if dup_nbrs.len() >= 2 {
@@ -360,7 +406,9 @@ impl Index {
                     ensure_edge(dup_nbrs[w], dup_nbrs[(w + 1) % dup_nbrs.len()]);
                 }
             }
-            repaired_unreachable = Some(self.repair_reachability_only());
+            if repair_reachability {
+                repaired_unreachable = Some(self.repair_reachability_only());
+            }
         }
         self.ext[u as usize] = NO_ID;
         self.pending_free.push(u);
@@ -447,7 +495,7 @@ impl Index {
         Ok(())
     }
 
-    fn prepare_batch_vectors(&self, count: usize, x: &[f32]) -> Result<Vec<f32>> {
+    fn prepare_batch_vectors<'a>(&self, count: usize, x: &'a [f32]) -> Result<Cow<'a, [f32]>> {
         let expected = count
             .checked_mul(self.dim)
             .ok_or_else(|| Error("batch size overflows vector buffer length".into()))?;
@@ -455,18 +503,20 @@ impl Index {
             return Err(Error(format!("expected {} floats ({} x {}), got {}", expected, count, self.dim, x.len())));
         }
         crate::index::check_finite(x, "the items' numbers")?;
-        let mut buf = x.to_vec();
         if self.metric == Metric::Cos {
+            let mut buf = x.to_vec();
             for row in buf.chunks_exact_mut(self.dim) {
                 normalize(row);
             }
+            Ok(Cow::Owned(buf))
+        } else {
+            Ok(Cow::Borrowed(x))
         }
-        Ok(buf)
     }
 
     /// Link a batch of prepared `(ids, flat_vecs)` into clean slots using parallel Vamana sub-batches.
     /// Caller must have validated all IDs (distinct, valid range, not present in `slot_of`) and capacity.
-    fn insert_batch_slots(&mut self, ids: &[u64], vecs: &[f32]) {
+    fn insert_batch_slots(&mut self, ids: &[u64], vecs: &[f32], force_reachability: bool) {
         if ids.is_empty() {
             return;
         }
@@ -510,7 +560,9 @@ impl Index {
 
         // If every prior item was deleted, seed `self.start` from the batch (preferring a nonzero row on Cos/Ip).
         let mut to_link = new_slots;
+        let mut rerooted = false;
         if !self.graph.is_alive(self.start as usize) {
+            rerooted = true;
             let pick = if self.metric == Metric::L2 {
                 0
             } else {
@@ -525,9 +577,10 @@ impl Index {
             self.graph.set_links(root as usize, &[]);
         }
 
+        let live_before = self.slot_of.len().saturating_sub(to_link.len()).max(1);
+        let mut any_new_unlinked = false;
         if !to_link.is_empty() {
             let (r, l, alpha, max_batch_frac) = (self.s.r, self.s.l_build, self.s.alpha, self.s.max_batch_frac);
-            let live_before = self.slot_of.len().saturating_sub(to_link.len()).max(1);
             let start = self.start;
             let sp = space_of(&self.flipped, &self.store, d, self.metric);
             let graph = &mut self.graph;
@@ -544,15 +597,29 @@ impl Index {
                     graph.alive[u as usize] = 1;
                 }
                 back_links(graph, &sp, batch, r, alpha);
+                if !any_new_unlinked {
+                    for &u in batch {
+                        let has_back = graph.links(u as usize).iter().any(|&t| graph.links(t as usize).contains(&u));
+                        if !has_back {
+                            any_new_unlinked = true;
+                            break;
+                        }
+                    }
+                }
                 pos += bsz;
             }
             self.change_checks += checks;
         }
 
-        let remaining = self.repair_reachability_only();
+        // Run full-graph reachability repair when root changed, deletes preceded this batch, any new item
+        // received no back-link, or the batch is large enough (>=10% of graph) to amortize the O(N) BFS.
+        let run_reach = rerooted || force_reachability || any_new_unlinked || k.saturating_mul(10) >= live_before;
+        let repaired = if run_reach { Some(self.repair_reachability_only()) } else { None };
         self.note_changes(k);
-        if self.build_health.as_ref().is_none_or(|h| h.generation != self.generation) {
-            self.record_reachability_health(remaining);
+        if let Some(remaining) = repaired {
+            if self.build_health.as_ref().is_none_or(|h| h.generation != self.generation) {
+                self.record_reachability_health(remaining);
+            }
         }
     }
 
@@ -579,30 +646,37 @@ impl Index {
                 return Err(Error(format!("id {id} is already in the index; use upsert_batch or update")));
             }
         }
-        self.insert_batch_slots(ids, &vecs);
+        self.insert_batch_slots(ids, &vecs, false);
         Ok(())
     }
 
-    /// Delete a batch of existing items with immediate neighbor repair. Validates all IDs up front so
-    /// missing or duplicate IDs leave the index completely unchanged.
+    /// Delete a batch of existing items with immediate neighbor repair and a single post-batch
+    /// reachability repair. Validates all IDs up front so missing or duplicate IDs leave the index unchanged.
     pub fn delete_batch(&mut self, ids: &[u64]) -> Result<()> {
         self.check_mutable()?;
         if ids.is_empty() {
             return Ok(());
         }
         let mut seen = HashSet::with_capacity(ids.len());
+        let mut del_slots = Vec::with_capacity(ids.len());
         for &id in ids {
             if !seen.insert(id) {
                 return Err(Error(format!("duplicate id {id} in delete_batch")));
             }
-            if !self.slot_of.contains_key(&id) {
+            let Some(&slot) = self.slot_of.get(&id) else {
                 return Err(Error(format!("no item with id {id}")));
-            }
+            };
+            del_slots.push(slot);
         }
+        let dup_preds = self.collect_batch_dup_preds(&del_slots);
         for &id in ids {
-            self.delete_inner(id, false)?;
+            self.delete_one(id, false, false, Some(&dup_preds))?;
         }
+        let remaining = self.repair_reachability_only();
         self.note_changes(ids.len());
+        if self.build_health.as_ref().is_none_or(|h| h.generation != self.generation) {
+            self.record_reachability_health(remaining);
+        }
         Ok(())
     }
 
@@ -616,6 +690,7 @@ impl Index {
         }
         let mut seen = HashSet::with_capacity(ids.len());
         let mut existing = Vec::new();
+        let mut existing_slots = Vec::new();
         for &id in ids {
             if id == NO_ID || id > i64::MAX as u64 {
                 return Err(Error("id must be in 0..=i64::MAX".into()));
@@ -623,24 +698,30 @@ impl Index {
             if !seen.insert(id) {
                 return Err(Error(format!("duplicate id {id} in batch")));
             }
-            if self.slot_of.contains_key(&id) {
+            if let Some(&slot) = self.slot_of.get(&id) {
                 existing.push(id);
+                existing_slots.push(slot);
             }
         }
         let net_new = ids.len() - existing.len();
         if self.slot_of.len().saturating_add(net_new) > MAX_SLOTS {
             return Err(Error("index would exceed maximum slot capacity (2^31 - 1)".into()));
         }
-        for id in existing {
-            self.delete_inner(id, false)?;
+        let had_existing = !existing.is_empty();
+        if had_existing {
+            let dup_preds = self.collect_batch_dup_preds(&existing_slots);
+            for id in existing {
+                self.delete_one(id, false, false, Some(&dup_preds))?;
+            }
         }
-        self.insert_batch_slots(ids, &vecs);
+        self.insert_batch_slots(ids, &vecs, had_existing);
         Ok(())
     }
 
     /// Reclaim tombstone slots, strip dead links, repair reachability, renumber live items in BFS order
-    /// for cache locality, shrink backing arrays, retrain compressed codes from live vectors, drop any
-    /// lazy Möbius build buffer, and recalibrate learned effort when audited live queries are available.
+    /// for cache locality, shrink backing arrays, retrain compressed codes from live vectors (with codec
+    /// fidelity check under `Tune::Auto`), drop any lazy Möbius build buffer, and recalibrate learned
+    /// effort when audited live queries are available.
     pub fn compact(&mut self) -> Result<CompactReport> {
         self.check_mutable()?;
         let old_capacity = self.graph.capacity();
@@ -656,8 +737,12 @@ impl Index {
             self.graph.resize_to(1);
             self.graph.nbrs.fill(0);
             self.store.resize_to(1);
+            // Zero the sentinel row so deleted user floats are not retained on disk.
+            let zeros = vec![0.0f32; self.dim];
+            self.store.set(0, &zeros);
             if let Some(c) = &mut self.codes {
                 c.resize_to(1);
+                c.set(0, &zeros);
             }
             self.ext.resize(1, NO_ID);
             self.ext.shrink_to_fit();
@@ -668,6 +753,7 @@ impl Index {
             self.start = 0;
             self.free.push(0);
             self.free.shrink_to_fit();
+            *self.item_gap.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.generation = self.generation.saturating_add(1);
             // Any effort table calibrated before deleting all items is obsolete.
             if self.has_learned_effort() {
@@ -689,10 +775,12 @@ impl Index {
         }
 
         let reclaimed_slots = self.n_used.saturating_sub(live);
-        drop_dead_links(&mut self.graph, 0..self.n_used);
-        let unreachable = self.repair_reachability_only();
-        // Drop the lazy Möbius buffer before renumbering so we don't permute a buffer we immediately free.
+        // Free old compressed codes and lazy Möbius buffer BEFORE renumbering and resizing:
+        // avoids permuting discarded code bytes and eliminates 2x peak Codes RAM during `make_codes()`.
+        let had_codes = self.codes.take().is_some();
         self.flipped = None;
+        drop_dead_links(&mut self.graph, 0..self.n_used);
+        let _ = self.repair_reachability_only();
         self.renumber();
 
         let spare_slots = (live as f32 * self.s.spare).ceil().max(0.0) as usize;
@@ -711,12 +799,12 @@ impl Index {
         if shrinking_ext {
             self.ext.shrink_to_fit();
         }
-        // Clear unused tail neighbor slots for every live row (including `live == 1`, where `renumber` returns early)
-        // and zero all spare slots so snapshots always pass strict `load()` bounds validation.
+        // Zero unused neighbor tails when `renumber()` skipped `n < 2`, plus all spare slots so
+        // compacted snapshots always pass strict `persist::load()` bounds validation.
         let s = self.graph.slots;
-        for u in 0..live {
-            let k = self.graph.deg[u] as usize;
-            self.graph.nbrs[u * s + k..(u + 1) * s].fill(0);
+        if live == 1 {
+            let k = self.graph.deg[0] as usize;
+            self.graph.nbrs[k..s].fill(0);
         }
         self.graph.nbrs[live * s..new_capacity * s].fill(0);
         for u in live..new_capacity {
@@ -725,16 +813,42 @@ impl Index {
             self.graph.clear_slot_extra(u);
             self.ext[u] = NO_ID;
         }
-        if self.codes.is_some() {
+
+        // Re-wire exact-duplicate rings and verify reachability on the compacted `0..live` graph,
+        // then retrain compressed codes and rerun codec fidelity self-checks under `Tune::Auto`.
+        let (class_of, class_reps, unreachable) = self.repair_duplicates_and_reachability();
+        if had_codes {
             self.make_codes();
         }
-
+        *self.item_gap.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.generation = self.generation.saturating_add(1);
         #[cfg(feature = "research")]
         {
             self.buckets = None;
         }
-        self.record_reachability_health(unreachable);
+
+        let (codec_probes, initial_codec_recall, initial_codec_zero_hits, codec_fallback, codec_repaired) =
+            if self.s.tune == Tune::Auto && self.codes.is_some() {
+                self.check_codec_fidelity(&class_of, class_reps)
+            } else {
+                (0, 1.0, 0.0, None, true)
+            };
+        if codec_fallback.is_some() {
+            if let Some(t) = &mut self.tuning {
+                t.chosen_code_bits = self.s.code_bits;
+                t.chosen_rerank = self.s.rerank;
+            }
+        }
+        self.build_health = Some(BuildHealth {
+            generation: self.generation,
+            live_items: live,
+            unreachable,
+            codec_probes,
+            initial_codec_recall,
+            initial_codec_zero_hits,
+            codec_fallback,
+            codec_repaired,
+        });
 
         let effort_relearned = self.has_learned_effort() && self.relearn_effort().is_some();
 
@@ -1036,5 +1150,70 @@ mod tests {
                 assert_eq!(out.ids[0], 777);
             }
         }
+    }
+
+    #[test]
+    fn round2_regressions_codec_fidelity_r2_delete_batch_item_gap_and_sentinel() {
+        // 1. Codex P0: adding a huge outlier + compact() under Tune::Auto must rerun codec fidelity
+        //    check and fall back to exact walk so recall@1 stays 512/512 (not 50/512).
+        let x: Vec<f32> = (0..512).map(|i| i as f32).collect();
+        let ids: Vec<u64> = (0..512).collect();
+        let mut idx = Index::new(1, Metric::L2, Settings::default()).unwrap();
+        idx.build(&x, &ids, None).unwrap();
+        idx.add_batch(&[512], &[1e8]).unwrap();
+        idx.compact().unwrap();
+        assert_eq!(idx.settings().code_bits, 0, "compact must fall back to exact walk on outlier collapse");
+        let out = idx.search(&x, 1, Effort::List(64)).unwrap();
+        let exact_hits = out.ids.iter().enumerate().filter(|&(i, &id)| id == i as i64).count();
+        assert_eq!(exact_hits, 512, "expected 512/512 recall@1 after outlier add_batch + compact");
+
+        // 2. Codex P1 #1: tight r=2 graph batch deletion must keep surviving items reachable.
+        let x128: Vec<f32> = (0..128).map(|i| i as f32).collect();
+        let ids128: Vec<u64> = (0..128).collect();
+        let s_tight = Settings { r: 2, l_build: 8, code_bits: 0, learned_effort: false, ..Settings::default() };
+        let mut idx2 = Index::new(1, Metric::L2, s_tight).unwrap();
+        idx2.build(&x128, &ids128, None).unwrap();
+        let del: Vec<u64> = (1..127).collect();
+        idx2.delete_batch(&del).unwrap();
+        idx2.check_invariants();
+        assert_eq!(idx2.stats().unreachable, 0);
+        let out2 = idx2.search(&[127.0], 2, Effort::List(16)).unwrap();
+        assert_eq!(out2.ids[0], 127);
+
+        // 3. Codex P1 #2: compact() invalidates cached item_gap after scale shift.
+        let mut idx3 = Index::new(4, Metric::L2, Settings { r: 8, l_build: 16, code_bits: 8, learned_effort: false, ..Settings::default() }).unwrap();
+        let base_x: Vec<f32> = data(32, 4, 303);
+        let base_ids: Vec<u64> = (0..32).collect();
+        idx3.build(&base_x, &base_ids, None).unwrap();
+        let gap_before = idx3.item_gap().unwrap();
+        let big_x: Vec<f32> = base_x.iter().map(|&v| v * 1000.0).collect();
+        idx3.upsert_batch(&base_ids, &big_x).unwrap();
+        idx3.compact().unwrap();
+        let gap_after = idx3.item_gap().unwrap();
+        assert!(gap_after > gap_before * 100.0, "expected refreshed L2 item_gap ({gap_after} vs {gap_before})");
+
+        // 4. Codex P1 #3 + Gemini P1-3: compacted-empty index zeroes sentinel vector and emits no rebuild diagnostic.
+        idx3.delete_batch(&base_ids).unwrap();
+        idx3.compact().unwrap();
+        assert!(idx3.store.row(0).iter().all(|&v| v == 0.0), "empty sentinel must not retain deleted floats");
+        assert!(
+            idx3.diagnostics().iter().all(|d| !d.what.contains("compact") && !d.what.contains("Rebuild")),
+            "compacted-empty index must not emit tombstone diagnostic: {:?}",
+            idx3.diagnostics()
+        );
+
+        // 5. Gemini P0-3: duplicate-heavy delete_batch preserves connectivity cleanly.
+        let mut dup_x = Vec::with_capacity(200 * 4);
+        for i in 0..200 {
+            let bucket = (i / 10) as f32;
+            dup_x.extend_from_slice(&[bucket, bucket + 1.0, bucket + 2.0, bucket + 3.0]);
+        }
+        let dup_ids: Vec<u64> = (0..200).collect();
+        let mut idx4 = Index::new(4, Metric::L2, Settings { r: 8, l_build: 24, code_bits: 8, learned_effort: false, ..Settings::default() }).unwrap();
+        idx4.build(&dup_x, &dup_ids, None).unwrap();
+        let dup_del: Vec<u64> = (0..200).filter(|i| i % 2 == 0).collect();
+        idx4.delete_batch(&dup_del).unwrap();
+        idx4.check_invariants();
+        assert_eq!(idx4.stats().unreachable, 0);
     }
 }
