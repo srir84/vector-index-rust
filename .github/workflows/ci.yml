@@ -105,8 +105,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly-2026-12-01
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-01
           components: rust-src
       - name: AddressSanitizer (memory safety & SIMD bounds)
         env:
