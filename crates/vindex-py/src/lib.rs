@@ -106,11 +106,89 @@ fn id_of(id: i64) -> PyResult<u64> {
     u64::try_from(id).map_err(|_| PyValueError::new_err("ids must be non-negative"))
 }
 
-fn extract_ids_u64(py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-    let raw = extract_c_1d::<i64>(py, ids, "int64", "ids")?;
+fn extract_ids_u64_named(py: Python<'_>, ids: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
+    let raw = extract_c_1d::<i64>(py, ids, "int64", name)?;
     let mut out = Vec::with_capacity(raw.len());
     for id in raw {
         out.push(id_of(id)?);
+    }
+    Ok(out)
+}
+
+fn extract_ids_u64(py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    extract_ids_u64_named(py, ids, "ids")
+}
+
+/// Extract an ID allowlist from a 1D numpy `int64` array or a Python sequence/set of non-negative ints.
+/// Strictly rejects strings, bytes, dicts, memoryviews, booleans, floats, 2D+ arrays, negative/out-of-range
+/// integers, and guards against untrusted `__len__` hints.
+fn extract_allow_u64(py: Python<'_>, allow: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    if let Ok(arr1) = allow.extract::<PyReadonlyArray1<'_, i64>>() {
+        if arr1.is_c_contiguous() && (arr1.data() as usize).is_multiple_of(std::mem::align_of::<i64>()) {
+            if let Ok(slice) = arr1.as_slice() {
+                let mut out = Vec::new();
+                out.try_reserve_exact(slice.len())
+                    .map_err(|_| PyValueError::new_err("allow allocation too large"))?;
+                for &id in slice {
+                    out.push(id_of(id)?);
+                }
+                return Ok(out);
+            }
+        }
+        return extract_ids_u64_named(py, allow, "allow");
+    }
+    let np = py.import("numpy")?;
+    let ndarray = np.getattr("ndarray")?;
+    if allow.is_instance(&ndarray)? {
+        return extract_ids_u64_named(py, allow, "allow");
+    }
+    if allow.is_instance_of::<pyo3::types::PyString>()
+        || allow.is_instance_of::<pyo3::types::PyBytes>()
+        || allow.is_instance_of::<pyo3::types::PyByteArray>()
+        || allow.is_instance_of::<pyo3::types::PyDict>()
+    {
+        return Err(PyTypeError::new_err("allow must be a 1D int64 numpy array or sequence/set of ints"));
+    }
+    let builtins = py.import("builtins")?;
+    let memview = builtins.getattr("memoryview")?;
+    if allow.is_instance(&memview)? {
+        return Err(PyTypeError::new_err("allow must be a 1D int64 numpy array or sequence/set of ints"));
+    }
+    const MAX_ALLOW_ITER: usize = 64_000_000;
+    let range_ty = builtins.getattr("range")?;
+    if allow.is_instance(&range_ty)? {
+        if let Ok(rlen) = allow.len() {
+            if rlen > MAX_ALLOW_ITER {
+                return Err(PyValueError::new_err(format!(
+                    "allow range length ({rlen}) exceeds maximum supported length ({MAX_ALLOW_ITER})"
+                )));
+            }
+        }
+    }
+    // Accept plain Python iterables (list, tuple, set, frozenset, range) of exact `int` (not `bool`).
+    // Use bounded, fallible reservations so malicious `__len__` hints or huge/infinite iterables raise ValueError instead of aborting.
+    let iter = allow.try_iter().map_err(|_| PyTypeError::new_err("allow must be a 1D int64 numpy array or sequence/set of ints"))?;
+    let mut out = Vec::new();
+    let hint = allow.len().unwrap_or(0).min(1 << 16);
+    out.try_reserve(hint).map_err(|_| PyValueError::new_err("allow allocation too large"))?;
+    for item in iter {
+        if out.len() >= MAX_ALLOW_ITER {
+            return Err(PyValueError::new_err(format!(
+                "allow iterable exceeds maximum supported length ({MAX_ALLOW_ITER})"
+            )));
+        }
+        let item = item?;
+        if item.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(PyTypeError::new_err("allow entries must be ints, not bool"));
+        }
+        let v: i64 = item
+            .extract()
+            .map_err(|_| PyValueError::new_err("allow entries must be integers in 0..=i64::MAX"))?;
+        if out.len() == out.capacity() {
+            let grow = out.len().clamp(64, 1 << 20);
+            out.try_reserve(grow).map_err(|_| PyValueError::new_err("allow allocation too large"))?;
+        }
+        out.push(id_of(v)?);
     }
     Ok(out)
 }
@@ -397,6 +475,66 @@ impl PyIndex {
         }
         Ok(())
     }
+
+    fn extract_queries<'py>(&self, py: Python<'py>, q: &Bound<'py, PyAny>) -> PyResult<(bool, usize, Vec<f32>)> {
+        if let Ok(arr2) = q.extract::<PyReadonlyArray2<'py, f32>>() {
+            let shape = arr2.shape();
+            let (rows, cols) = (shape[0], shape[1]);
+            self.check_cols(cols, "q")?;
+            if arr2.is_c_contiguous() && (arr2.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                if let Ok(slice) = arr2.as_slice() {
+                    return Ok((false, rows, slice.to_vec()));
+                }
+            }
+            let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+            self.check_cols(cols, "q")?;
+            return Ok((false, rows, data));
+        }
+        if let Ok(arr1) = q.extract::<PyReadonlyArray1<'py, f32>>() {
+            let len = arr1.shape()[0];
+            if len != self.dim {
+                return Err(PyValueError::new_err(format!("q has {len} elements; this index has {}", self.dim)));
+            }
+            if arr1.is_c_contiguous() && (arr1.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                if let Ok(slice) = arr1.as_slice() {
+                    return Ok((true, 1, slice.to_vec()));
+                }
+            }
+            let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
+            return Ok((true, 1, data));
+        }
+        let np = py.import("numpy")?;
+        let ndarray = np.getattr("ndarray")?;
+        if !q.is_instance(&ndarray)? {
+            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
+        }
+        let dt = q.getattr("dtype")?.getattr("name")?.extract::<String>()?;
+        if dt != "float32" {
+            return Err(PyTypeError::new_err(format!("q must have dtype float32, got {dt}")));
+        }
+        let ndim: usize = q.getattr("ndim")?.extract()?;
+        match ndim {
+            2 => {
+                let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+                self.check_cols(cols, "q")?;
+                Ok((false, rows, data))
+            }
+            1 => {
+                let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
+                if data.len() != self.dim {
+                    return Err(PyValueError::new_err(format!(
+                        "q has {} elements; this index has {}",
+                        data.len(),
+                        self.dim
+                    )));
+                }
+                Ok((true, 1, data))
+            }
+            _ => Err(PyTypeError::new_err(format!(
+                "q must be a 1D or 2D numpy float32 array, got {ndim}D"
+            ))),
+        }
+    }
 }
 
 #[pymethods]
@@ -477,8 +615,10 @@ impl PyIndex {
     }
 
     /// Search for the `k` closest items. Accepts either a 2D `(nq, dim)` batch or a 1D `(dim,)` single query.
-    /// When neither `list_size` nor `target` is given, uses `target=0.95` if calibrated, else `list_size=max(100, k)`.
-    #[pyo3(signature = (q, k=10, list_size=None, target=None, threads=1))]
+    /// When neither `list_size` nor `target` is given, uses `target=0.95` if calibrated and `k <= 100`, else `list_size=max(100, 2*k)`.
+    /// Pass `allow` (1D `int64` array or iterable of IDs) for constrained allowlist filtering (incompatible with `target`).
+    #[pyo3(signature = (q, k=10, list_size=None, target=None, threads=1, allow=None))]
+    #[allow(clippy::too_many_arguments)]
     fn search<'py>(
         &self,
         py: Python<'py>,
@@ -487,10 +627,22 @@ impl PyIndex {
         list_size: Option<usize>,
         target: Option<f64>,
         threads: usize,
+        allow: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         if threads == 0 || threads > 1024 {
             return Err(PyValueError::new_err("threads must be in 1..=1024"));
         }
+        let allow_vec = match allow {
+            Some(a) => {
+                if target.is_some() {
+                    return Err(PyValueError::new_err(
+                        "filtered search (allow=...) does not support target=... because learned effort is calibrated on unfiltered queries; pass list_size=... or omit both",
+                    ));
+                }
+                Some(extract_allow_u64(py, a)?)
+            }
+            None => None,
+        };
         let explicit_effort = match (list_size, target) {
             (Some(l), None) => Some(::vindex::Effort::List(l)),
             (None, Some(t)) => Some(::vindex::Effort::Target(t)),
@@ -498,79 +650,21 @@ impl PyIndex {
             _ => return Err(PyValueError::new_err("give list_size or target, not both")),
         };
 
-        let (is_1d, nq, qv) = if let Ok(arr2) = q.extract::<PyReadonlyArray2<'py, f32>>() {
-            let shape = arr2.shape();
-            let (rows, cols) = (shape[0], shape[1]);
-            self.check_cols(cols, "q")?;
-            if arr2.is_c_contiguous() && (arr2.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-                if let Ok(slice) = arr2.as_slice() {
-                    (false, rows, slice.to_vec())
-                } else {
-                    let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
-                    self.check_cols(cols, "q")?;
-                    (false, rows, data)
-                }
-            } else {
-                let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
-                self.check_cols(cols, "q")?;
-                (false, rows, data)
-            }
-        } else if let Ok(arr1) = q.extract::<PyReadonlyArray1<'py, f32>>() {
-            let len = arr1.shape()[0];
-            if len != self.dim {
-                return Err(PyValueError::new_err(format!("q has {len} elements; this index has {}", self.dim)));
-            }
-            if arr1.is_c_contiguous() && (arr1.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-                if let Ok(slice) = arr1.as_slice() {
-                    (true, 1, slice.to_vec())
-                } else {
-                    let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
-                    (true, 1, data)
-                }
-            } else {
-                let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
-                (true, 1, data)
-            }
-        } else {
-            let np = py.import("numpy")?;
-            let ndarray = np.getattr("ndarray")?;
-            if !q.is_instance(&ndarray)? {
-                return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
-            }
-            let dt = q.getattr("dtype")?.getattr("name")?.extract::<String>()?;
-            if dt != "float32" {
-                return Err(PyTypeError::new_err(format!("q must have dtype float32, got {dt}")));
-            }
-            let ndim: usize = q.getattr("ndim")?.extract()?;
-            match ndim {
-                2 => {
-                    let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
-                    self.check_cols(cols, "q")?;
-                    (false, rows, data)
-                }
-                1 => {
-                    let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
-                    if data.len() != self.dim {
-                        return Err(PyValueError::new_err(format!(
-                            "q has {} elements; this index has {}",
-                            data.len(),
-                            self.dim
-                        )));
-                    }
-                    (true, 1, data)
-                }
-                _ => {
-                    return Err(PyTypeError::new_err(format!(
-                        "q must be a 1D or 2D numpy float32 array, got {ndim}D"
-                    )));
-                }
-            }
-        };
+        let (is_1d, nq, qv) = self.extract_queries(py, q)?;
 
         let pool = if threads > 1 && !is_1d { Some(self.pool(threads)?) } else { None };
         let out = py.detach(|| {
             let g = self.read()?;
             let inner: &::vindex::Index = &g;
+            if let Some(ref av) = allow_vec {
+                let l = list_size.unwrap_or_else(|| k.saturating_mul(2).max(100));
+                let res = match pool {
+                    Some(p) => p.install(|| inner.search_filtered(&qv, k, l, av)),
+                    None => inner.search_filtered_here(&qv, k, l, av),
+                }
+                .map_err(to_py)?;
+                return Ok(res.out);
+            }
             let effort = explicit_effort.unwrap_or_else(|| {
                 if inner.has_learned_effort() && k <= ::vindex::MAX_CALIBRATED_K {
                     ::vindex::Effort::Target(0.95)
@@ -597,6 +691,66 @@ impl PyIndex {
                 Array2::from_shape_vec((nq, k), out.ids).expect("shape").into_pyarray(py),
                 Array2::from_shape_vec((nq, k), out.dists).expect("shape").into_pyarray(py),
                 out.checks.into_pyarray(py),
+            );
+            Ok(tup.into_pyobject(py)?.into_any().unbind())
+        }
+    }
+
+    /// Constrained allowlist search returning `(ids, dists, checks, info)` where `info` reports the chosen
+    /// `strategy` (`"exact"` or `"graph_walk"`), `exact` (`bool`), `allowed_live`, and `selectivity`.
+    #[pyo3(signature = (q, allow, k=10, list_size=None, threads=1))]
+    fn search_filtered<'py>(
+        &self,
+        py: Python<'py>,
+        q: &Bound<'py, PyAny>,
+        allow: &Bound<'py, PyAny>,
+        k: usize,
+        list_size: Option<usize>,
+        threads: usize,
+    ) -> PyResult<Py<PyAny>> {
+        if threads == 0 || threads > 1024 {
+            return Err(PyValueError::new_err("threads must be in 1..=1024"));
+        }
+        let allow_vec = extract_allow_u64(py, allow)?;
+        let (is_1d, nq, qv) = self.extract_queries(py, q)?;
+        let l = list_size.unwrap_or_else(|| k.saturating_mul(2).max(100));
+        let pool = if threads > 1 && !is_1d { Some(self.pool(threads)?) } else { None };
+        let rep = py.detach(|| {
+            let g = self.read()?;
+            let inner: &::vindex::Index = &g;
+            match pool {
+                Some(p) => p.install(|| inner.search_filtered(&qv, k, l, &allow_vec)),
+                None => inner.search_filtered_here(&qv, k, l, &allow_vec),
+            }
+            .map_err(to_py)
+        })?;
+
+        let info = PyDict::new(py);
+        let strat = match rep.strategy {
+            ::vindex::FilterStrategy::Exact => "exact",
+            ::vindex::FilterStrategy::GraphWalk => "graph_walk",
+        };
+        info.set_item("strategy", strat)?;
+        info.set_item("exact", rep.is_exact())?;
+        info.set_item("allowed_live", rep.allowed_live)?;
+        info.set_item("selectivity", rep.selectivity)?;
+        info.set_item("rescued_queries", rep.rescued_queries)?;
+
+        let out = rep.out;
+        if is_1d {
+            let tup = (
+                out.ids.into_pyarray(py),
+                out.dists.into_pyarray(py),
+                out.checks.first().copied().unwrap_or(0),
+                info,
+            );
+            Ok(tup.into_pyobject(py)?.into_any().unbind())
+        } else {
+            let tup = (
+                Array2::from_shape_vec((nq, k), out.ids).expect("shape").into_pyarray(py),
+                Array2::from_shape_vec((nq, k), out.dists).expect("shape").into_pyarray(py),
+                out.checks.into_pyarray(py),
+                info,
             );
             Ok(tup.into_pyobject(py)?.into_any().unbind())
         }
