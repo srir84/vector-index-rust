@@ -521,7 +521,7 @@ pub fn estimate_build_bytes(
     let cap = build_capacity(n, s.spare)?;
     let slots = s.slots();
     let workers = threads.max(1);
-    let n_train = if dim > 0 { train_q_floats / dim } else { 0 };
+    let n_train = train_q_floats.checked_div(dim).unwrap_or(0);
     let uses_flipped = match s.build_space {
         BuildSpaceKind::Auto => metric == Metric::Ip,
         BuildSpaceKind::Same => false,
