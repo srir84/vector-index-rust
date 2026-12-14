@@ -2,6 +2,24 @@
 
 All notable changes to `vindex` (Rust crate `vindex`, Python package `vindex-rs`) are documented here.
 
+## [0.3.0] - 2026-12-13
+
+### Highlights
+- **Parallel batch mutations & compaction:** added `add_batch`, `delete_batch`, `upsert_batch`, and memory-reclaiming `compact()` (returning `CompactReport` with reclaimed slots, capacity shrink, and reachability verification) plus `stats()["tombstone_frac"]` in Python.
+- **`k`-aware effort calibration & 99%-recall rerank scaling:** learned effort tables now calibrate across `k ∈ {1, 10, 100}` (`MAX_CALIBRATED_K = 100`, persisted in backward-compatible `effort_k.bin`) with dynamic `effective_rerank` widening that eliminates the 99%-recall rerank ceiling on quantized indexes.
+- **Constrained ID-allowlist filtering:** added `Index::search_filtered` / `search_filtered_here` in Rust and `idx.search(..., allow=...)` / `idx.search_filtered(...)` in Python with automatic exact brute-force crossover on small allowlists, `O(log L)` traverse-all / collect-allowed graph walk, automatic underfill rescue, honest `FilterStrategy` / `rescued_queries` reporting, and `audit()`/`usage()` isolation.
+- **Production observability, cancellation & memory guard:** derived `serde::Serialize` on all public Rust reports, results, configs, enums, and `Error`; added cooperative lock-free `Progress::cancel()` / `Index::cancel_build()` with clean unbuilt rollback; added phase-by-phase `BuildOptions::max_memory_bytes` / Python `build(..., max_memory_bytes=...)` with fallible allocations.
+- **Automatic `float16` / `bfloat16` Python input conversion:** accepts `np.float16` and `bfloat16` (e.g. `ml_dtypes.bfloat16`) vectors at the Python boundary with exact pure-Rust conversion, C-level `PyUntypedArray` anti-spoofing and pre-materialization shape/budget checks, and zero overhead on the aligned C-contiguous `float32` fast path.
+- **Front-door API & concurrency polish:** added `checked_queries()` alias alongside `checked_questions()`, exposed `simd_backend()`, moved `save()` onto the shared read lock (serialized by `save_lock` so searches run concurrently with snapshots), and fixed the x86_64 wide-row prefetch threshold.
+
+### Verification & CI Hardening
+- Added live Intel SDE AVX-512F/BW/VNNI execution, ASan + TSan sanitizers, MSRV 1.89 verification, exhaustive 65,536-pattern `f16`/`bf16` conversion tests, and real `ml_dtypes` `bfloat16` round-trip tests in CI.
+- Upgraded `tools/bench_x86.py` with isolated per-tool peak RSS (`VmHWM`), symmetric single/multi-core sweeps up to 99% recall, 1D p50/p99 latency, and cancellation-bounded exact float64 ground truth.
+
+### Known Limitations
+- The 13-dataset rival benchmark table was measured on an Apple M3 Max only; live Linux `x86_64` AVX-512 server rival comparisons via `tools/bench_x86.py` are planned next.
+- No metadata/payload store (`WHERE` predicates), hybrid BM25, distributed sharding, or GPU acceleration (constrained ID-allowlist filtering via `allow=` / `search_filtered()` is built in).
+
 ## [0.2.0] - 2026-12-13
 
 ### Highlights
