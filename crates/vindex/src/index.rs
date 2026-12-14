@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -18,7 +18,8 @@ use crate::codes::Codes;
 use crate::prefetch::prefetch_bytes;
 use crate::progress::Progress;
 use crate::score::{CodeScore, FullScore, Score};
-use crate::search::{finish_plain, finish_rerank, seed, walk, walk_with, Scratch, SortedList};
+use std::sync::{Arc, Mutex, RwLock};
+use crate::search::{finish_plain, finish_rerank, pack_dist_key, seed, unpack_dist_key, walk, walk_filtered, walk_with, Scratch, SlotMask, SortedList};
 use crate::store::Store;
 use crate::audit::{Checked, Estimate, Sample, SpotChecks, RELEARN_MIN};
 use crate::tune::Tuning;
@@ -301,6 +302,51 @@ impl SearchOut {
             .iter()
             .zip(&self.dists[start..end])
             .filter_map(|(&id, &d)| (id >= 0).then_some((id as u64, d)))
+    }
+}
+
+/// Strategy chosen by [`Index::search_filtered`] based on filter selectivity and storage mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterStrategy {
+    /// Exact brute-force scan over every allowed live item (recall = 1.0).
+    Exact,
+    /// Traverse all live graph vertices while collecting and reranking only allowed items (uncalibrated approximate).
+    GraphWalk,
+}
+
+/// Results of a constrained ID-allowlist filtered search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilteredSearchOut {
+    pub out: SearchOut,
+    /// Execution strategy selected for this allowlist (`Exact` on small allowlists, `GraphWalk` otherwise).
+    /// Note: storage-specific exact thresholds mean RAM and SSD modes may pick different strategies near the crossover.
+    pub strategy: FilterStrategy,
+    /// Distinct live items in the index matching `allow`.
+    pub allowed_live: usize,
+    /// Fraction of live index items matching `allow` (`0.0` when the index has no live items).
+    pub selectivity: f64,
+    /// Number of queries in a `GraphWalk` batch that underfilled `< min(k, allowed_live)` and were rescued by exact scan.
+    pub rescued_queries: usize,
+}
+
+impl FilteredSearchOut {
+    /// Whether the batch ran exact brute-force (recall = 1.0) — either via `FilterStrategy::Exact` or
+    /// when every query in a non-empty batch was rescued by exact scan.
+    #[inline]
+    pub fn is_exact(&self) -> bool {
+        self.strategy == FilterStrategy::Exact || (self.queries() > 0 && self.rescued_queries == self.queries())
+    }
+
+    /// Number of queries in this filtered batch result.
+    #[inline]
+    pub fn queries(&self) -> usize {
+        self.out.queries()
+    }
+
+    /// Valid `(id, distance)` pairs for query `i`, skipping `-1` padding when fewer than `k` allowed items exist.
+    #[inline]
+    pub fn hits(&self, i: usize) -> impl Iterator<Item = (u64, f32)> + '_ {
+        self.out.hits(i)
     }
 }
 
@@ -2559,6 +2605,409 @@ impl Index {
         Ok(out)
     }
 
+    /// Filtered search constrained to external IDs in `allow`, in parallel across queries.
+    ///
+    /// Uses exact brute-force (`FilterStrategy::Exact`, recall = 1.0) when the allowed live subset is small,
+    /// and a traverse-all / collect-allowed Vamana graph walk (`FilterStrategy::GraphWalk`) otherwise.
+    /// Takes an explicit `list_size` (never `Effort::Target`, because learned effort is calibrated on
+    /// unfiltered queries) and is excluded from `audit()` and OOD `usage()` telemetry.
+    pub fn search_filtered(&self, q: &[f32], k: usize, list_size: usize, allow: &[u64]) -> Result<FilteredSearchOut> {
+        self.search_filtered_inner(q, k, list_size, allow, true)
+    }
+
+    /// Same as [`Index::search_filtered`], running on the calling thread without Rayon fan-out.
+    pub fn search_filtered_here(&self, q: &[f32], k: usize, list_size: usize, allow: &[u64]) -> Result<FilteredSearchOut> {
+        self.search_filtered_inner(q, k, list_size, allow, false)
+    }
+
+    fn search_filtered_inner(
+        &self,
+        q: &[f32],
+        k: usize,
+        list_size: usize,
+        allow: &[u64],
+        parallel: bool,
+    ) -> Result<FilteredSearchOut> {
+        let d = self.dim;
+        if k == 0 || k > 100_000 {
+            return err("k must be in 1..=100000");
+        }
+        if list_size == 0 {
+            return err("list_size must be at least 1");
+        }
+        if !q.len().is_multiple_of(d) {
+            return err("questions are not whole rows");
+        }
+        check_finite(q, "the questions")?;
+        if self.n_used == 0 {
+            return err("the index is empty; build it first");
+        }
+        let nq = q.len() / d;
+        let out_len = nq.checked_mul(k).ok_or_else(|| Error("nq * k overflows output size".into()))?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(out_len).map_err(|_| Error("search output ids allocation too large".into()))?;
+        ids.resize(out_len, -1);
+        let mut dists = Vec::new();
+        dists.try_reserve_exact(out_len).map_err(|_| Error("search output dists allocation too large".into()))?;
+        dists.resize(out_len, f32::INFINITY);
+        let mut checks = Vec::new();
+        checks.try_reserve_exact(nq).map_err(|_| Error("search output checks allocation too large".into()))?;
+        checks.resize(nq, 0);
+        let mut out = SearchOut { k, ids, dists, checks };
+
+        let live = self.slot_of.len();
+        if live == 0 || allow.is_empty() {
+            return Ok(FilteredSearchOut {
+                out,
+                strategy: FilterStrategy::Exact,
+                allowed_live: 0,
+                selectivity: 0.0,
+                rescued_queries: 0,
+            });
+        }
+
+        let logical_l = list_size.min(self.n_used.saturating_mul(2).max(1)).max(k);
+        let exact_cap = if self.store.is_mapped() { 1024usize } else { 16_384usize };
+        let should_exact = |m: usize| -> bool {
+            if m == 0 || m <= k {
+                return true;
+            }
+            if self.store.is_mapped() {
+                m <= 64 || (m.saturating_mul(100) <= live && m <= exact_cap)
+            } else {
+                let work_cap = if self.codes.is_none() {
+                    logical_l.saturating_mul(self.s.r.max(8))
+                } else {
+                    logical_l.saturating_mul(self.s.r.max(8)) / 4
+                };
+                m <= 256
+                    || (m.saturating_mul(50) <= live && m <= exact_cap)
+                    || (m <= work_cap.min(exact_cap) && m.saturating_mul(5) <= live)
+            }
+        };
+
+        enum ResolvedAllow {
+            Exact(Vec<u32>),
+            Walk(SlotMask),
+        }
+
+        let (resolved, allowed_live) = if allow.len() <= exact_cap {
+            let mut slots = Vec::with_capacity(allow.len().min(live));
+            for &id in allow {
+                if let Some(&slot) = self.slot_of.get(&id) {
+                    slots.push(slot);
+                }
+            }
+            slots.sort_unstable();
+            slots.dedup();
+            let m = slots.len();
+            if should_exact(m) {
+                (ResolvedAllow::Exact(slots), m)
+            } else {
+                let mut mask = SlotMask::try_new(self.n_used)
+                    .ok_or_else(|| Error("filtered search slot bitset allocation too large".into()))?;
+                for &s in &slots {
+                    mask.insert(s);
+                }
+                (ResolvedAllow::Walk(mask), m)
+            }
+        } else {
+            let mut mask = SlotMask::try_new(self.n_used)
+                .ok_or_else(|| Error("filtered search slot bitset allocation too large".into()))?;
+            let mut m = 0usize;
+            for &id in allow {
+                if let Some(&slot) = self.slot_of.get(&id) {
+                    if mask.insert(slot) {
+                        m += 1;
+                    }
+                }
+            }
+            if should_exact(m) {
+                let slots: Vec<u32> = mask.iter_slots().collect();
+                (ResolvedAllow::Exact(slots), m)
+            } else {
+                (ResolvedAllow::Walk(mask), m)
+            }
+        };
+
+        let selectivity = allowed_live as f64 / live as f64;
+        let strategy = match &resolved {
+            ResolvedAllow::Exact(_) => FilterStrategy::Exact,
+            ResolvedAllow::Walk(_) => FilterStrategy::GraphWalk,
+        };
+        if allowed_live == 0 || nq == 0 {
+            return Ok(FilteredSearchOut { out, strategy, allowed_live, selectivity, rescued_queries: 0 });
+        }
+
+        let cos = self.metric == Metric::Cos;
+        let rescued_count = AtomicUsize::new(0);
+        let one = |i: usize, oi: &mut [i64], od: &mut [f32], oc: &mut u64| {
+            WORK.with(|w| {
+                let mut w = w.borrow_mut();
+                let (s, qb) = &mut *w;
+                let qrow: &[f32] = if cos {
+                    qb.clear();
+                    qb.extend_from_slice(&q[i * d..(i + 1) * d]);
+                    normalize(qb);
+                    qb.as_slice()
+                } else {
+                    &q[i * d..(i + 1) * d]
+                };
+                match &resolved {
+                    ResolvedAllow::Exact(slots) => {
+                        *oc = self.exact_filtered_slots(qrow, k, slots, oi, od);
+                    }
+                    ResolvedAllow::Walk(mask) => {
+                        let (chk, rescued) = self.walk_filtered_one(qrow, k, logical_l, allowed_live, mask, s, oi, od);
+                        *oc = chk;
+                        if rescued {
+                            rescued_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        };
+
+        if parallel && nq > 1 {
+            out.ids
+                .par_chunks_mut(k)
+                .zip(out.dists.par_chunks_mut(k))
+                .zip(out.checks.par_iter_mut())
+                .enumerate()
+                .for_each(|(i, ((oi, od), oc))| one(i, oi, od, oc));
+        } else {
+            for (i, ((oi, od), oc)) in out.ids.chunks_mut(k).zip(out.dists.chunks_mut(k)).zip(out.checks.iter_mut()).enumerate() {
+                one(i, oi, od, oc);
+            }
+        }
+
+        Ok(FilteredSearchOut {
+            out,
+            strategy,
+            allowed_live,
+            selectivity,
+            rescued_queries: rescued_count.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Exact brute-force top-`k` over sorted ascending `slots` using batched SSD/RAM prefetching,
+    /// 4-at-a-time distance scoring, and a bounded `O(k)` max-heap.
+    fn exact_filtered_slots(&self, qrow: &[f32], k: usize, slots: &[u32], oi: &mut [i64], od: &mut [f32]) -> u64 {
+        let take = k.min(slots.len());
+        if take == 0 {
+            return 0;
+        }
+        let mut heap = std::collections::BinaryHeap::<u64>::with_capacity(take.saturating_add(1));
+        let mut push = |d: f32, slot: u32| {
+            let key = pack_dist_key(d, slot);
+            if heap.len() < take {
+                heap.push(key);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if key < *worst {
+                    *worst = key;
+                }
+            }
+        };
+        let mapped = self.store.is_mapped();
+        let ssd_batch = crate::prefetch::rerank_prefetch_cap().max(64);
+        if mapped {
+            for block in slots.chunks(ssd_batch) {
+                self.store.prefetch_rows(block);
+                let (quads, rem) = block.as_chunks::<4>();
+                for c in quads {
+                    let rows = c.map(|u| self.store.row(u as usize));
+                    let ds = self.metric.distance_n(qrow, rows);
+                    for j in 0..4 {
+                        push(ds[j], c[j]);
+                    }
+                }
+                for &u in rem {
+                    push(self.metric.distance(qrow, self.store.row(u as usize)), u);
+                }
+            }
+        } else {
+            let (quads, rem) = slots.as_chunks::<4>();
+            for (qi, c) in quads.iter().enumerate() {
+                if let Some(ahead) = quads.get(qi + 2) {
+                    for &u in ahead {
+                        let r = self.store.row(u as usize);
+                        prefetch_bytes(r.as_ptr() as *const u8, r.len() * 4);
+                    }
+                }
+                let rows = c.map(|u| self.store.row(u as usize));
+                let ds = self.metric.distance_n(qrow, rows);
+                for j in 0..4 {
+                    push(ds[j], c[j]);
+                }
+            }
+            for &u in rem {
+                push(self.metric.distance(qrow, self.store.row(u as usize)), u);
+            }
+        }
+        let mut best = heap.into_vec();
+        best.sort_unstable();
+        for (j, &key) in best.iter().enumerate() {
+            let (d, slot) = unpack_dist_key(key);
+            oi[j] = self.ext[slot as usize] as i64;
+            od[j] = d;
+        }
+        slots.len() as u64
+    }
+
+    /// Exact fallback scanning set bits of `mask` in ascending slot order using batched prefetching
+    /// and a bounded `O(k)` heap (avoids materializing a full `Vec<u32>` of all allowed slots).
+    fn exact_filtered_mask(&self, qrow: &[f32], k: usize, allowed_live: usize, mask: &SlotMask, oi: &mut [i64], od: &mut [f32]) -> u64 {
+        let take = k.min(allowed_live);
+        if take == 0 {
+            return 0;
+        }
+        let mut heap = std::collections::BinaryHeap::<u64>::with_capacity(take.saturating_add(1));
+        let mut push = |d: f32, slot: u32| {
+            let key = pack_dist_key(d, slot);
+            if heap.len() < take {
+                heap.push(key);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if key < *worst {
+                    *worst = key;
+                }
+            }
+        };
+        let mapped = self.store.is_mapped();
+        let mut batch = [0u32; 64];
+        let mut bn = 0usize;
+        let mut count = 0u64;
+        let mut score_batch = |b: &[u32]| {
+            if mapped {
+                self.store.prefetch_rows(b);
+            }
+            let (quads, rem) = b.as_chunks::<4>();
+            for (qi, c) in quads.iter().enumerate() {
+                if !mapped {
+                    if let Some(ahead) = quads.get(qi + 2) {
+                        for &u in ahead {
+                            let r = self.store.row(u as usize);
+                            prefetch_bytes(r.as_ptr() as *const u8, r.len() * 4);
+                        }
+                    }
+                }
+                let rows = c.map(|u| self.store.row(u as usize));
+                let ds = self.metric.distance_n(qrow, rows);
+                for j in 0..4 {
+                    push(ds[j], c[j]);
+                }
+            }
+            for &u in rem {
+                push(self.metric.distance(qrow, self.store.row(u as usize)), u);
+            }
+            count += b.len() as u64;
+        };
+        for slot in mask.iter_slots() {
+            batch[bn] = slot;
+            bn += 1;
+            if bn == batch.len() {
+                score_batch(&batch);
+                bn = 0;
+            }
+        }
+        if bn > 0 {
+            score_batch(&batch[..bn]);
+        }
+        let mut best = heap.into_vec();
+        best.sort_unstable();
+        for (j, &key) in best.iter().enumerate() {
+            let (d, slot) = unpack_dist_key(key);
+            oi[j] = self.ext[slot as usize] as i64;
+            od[j] = d;
+        }
+        count
+    }
+
+    /// Filtered graph walk for one already-scaled query; falls back to exact mask scan if the walk underfills
+    /// `< min(k, allowed_live)`. Returns `(checks, rescued)`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_filtered_one(
+        &self,
+        qrow: &[f32],
+        k: usize,
+        logical_l: usize,
+        allowed_live: usize,
+        mask: &SlotMask,
+        s: &mut Scratch,
+        oi: &mut [i64],
+        od: &mut [f32],
+    ) -> (u64, bool) {
+        let max_list = self.graph.capacity().max(1);
+        let nav_limit = logical_l.min(max_list).saturating_add(1);
+        let eff_rr = if self.codes.is_some() {
+            effective_rerank(self.s.rerank, k, logical_l)
+        } else {
+            k
+        };
+        let collect_cap = eff_rr.max(k).min(allowed_live).max(1);
+        let all_live = self.slot_of.len() == self.n_used;
+        let want = k.min(allowed_live);
+
+        let (checks, found, rescued) = match &self.codes {
+            Some(c) => {
+                let Scratch { list, filtered, visited, prep, rerank, .. } = s;
+                visited.begin(self.graph.capacity());
+                c.prepare_search(qrow, prep);
+                let mut sc = CodeScore { codes: c, prep: &*prep };
+                let walk_checks = if all_live {
+                    walk_filtered::<_, false>(&self.graph, self.start, filtered, list, visited, mask, &mut sc, nav_limit, collect_cap)
+                } else {
+                    walk_filtered::<_, true>(&self.graph, self.start, filtered, list, visited, mask, &mut sc, nav_limit, collect_cap)
+                };
+                if list.size < want {
+                    list.shrink_if_large();
+                    let exact_checks = self.exact_filtered_mask(qrow, k, allowed_live, mask, oi, od);
+                    return (walk_checks.saturating_add(exact_checks), true);
+                }
+                let mut full = FullScore { metric: self.metric, q: qrow, store: &self.store };
+                let (n, rc) = finish_rerank(
+                    &self.graph,
+                    true, // every slot in `list` is already verified alive & in `mask`
+                    list,
+                    k,
+                    eff_rr,
+                    &mut full,
+                    rerank,
+                    oi,
+                    od,
+                    |slots| self.prefetch_rerank(slots),
+                );
+                list.shrink_if_large();
+                (walk_checks.saturating_add(rc), n, false)
+            }
+            None => {
+                let Scratch { list, filtered, visited, .. } = s;
+                visited.begin(self.graph.capacity());
+                let mut sc = FullScore { metric: self.metric, q: qrow, store: &self.store };
+                let walk_checks = if all_live {
+                    walk_filtered::<_, false>(&self.graph, self.start, filtered, list, visited, mask, &mut sc, nav_limit, collect_cap)
+                } else {
+                    walk_filtered::<_, true>(&self.graph, self.start, filtered, list, visited, mask, &mut sc, nav_limit, collect_cap)
+                };
+                if list.size < want {
+                    list.shrink_if_large();
+                    let exact_checks = self.exact_filtered_mask(qrow, k, allowed_live, mask, oi, od);
+                    return (walk_checks.saturating_add(exact_checks), true);
+                }
+                let n = finish_plain(&self.graph, list, k, oi, od);
+                list.shrink_if_large();
+                (walk_checks, n, false)
+            }
+        };
+        for v in oi[..found].iter_mut() {
+            *v = self.ext[*v as usize] as i64;
+        }
+        // Zero-chance guard: if finish returned fewer than `want`, rescue with exact mask scan.
+        if found < want {
+            return (checks.saturating_add(self.exact_filtered_mask(qrow, k, allowed_live, mask, oi, od)), true);
+        }
+        (checks, rescued)
+    }
+
     /// Metric-aligned distance from a query to its top-1 item for online OOD shift tracking:
     /// `Cos` and `Ip` use cosine angle `1 - cos`; `L2` uses squared L2 distance (matching `1 - cos`
     /// scaling on unit vectors so the shared `ood_ratio = 1.5` threshold is unit-consistent).
@@ -3720,6 +4169,154 @@ mod tests {
         let loaded0 = Index::load(&dir0, crate::persist::Numbers::Ram).unwrap();
         assert!(!loaded0.has_learned_effort());
         let _ = std::fs::remove_dir_all(&dir0);
+    }
+
+    #[test]
+    fn filtered_allowlist_exact_graph_walk_underfill_ssd_and_audit_isolation() {
+        let (n, d) = (1200, 16);
+        let x = data(n, d, 1901);
+        let tq = data(200, d, 1902);
+        let q = data(30, d, 1903);
+        let ids: Vec<u64> = (0..n as u64).map(|i| i * 5 + 100).collect();
+
+        for (metric, code_bits) in [(Metric::Cos, 8u8), (Metric::L2, 4u8), (Metric::Ip, 0u8)] {
+            let s = Settings {
+                r: 16,
+                l_build: 48,
+                code_bits,
+                question_bits: if code_bits == 4 { 16 } else { 32 },
+                tune: Tune::Off,
+                question_links: Switch::Off,
+                effort_questions: 200,
+                audit_budget: 1e12, // if filtered search polluted audit, spot checks would explode
+                ..Settings::default()
+            };
+            let mut idx = Index::new(d, metric, s).unwrap();
+            idx.build(&x, &ids, Some(&tq)).unwrap();
+
+            // Delete 50 items so tombstones exist alongside allowed IDs.
+            let deleted: Vec<u64> = ids[..50].to_vec();
+            idx.delete_batch(&deleted).unwrap();
+
+            // 1. Small allowlist (15 live + duplicates + unknown + deleted) -> Exact strategy, recall == 1.0!
+            let mut small_allow: Vec<u64> = ids[100..115].to_vec();
+            small_allow.extend_from_slice(&ids[100..105]); // duplicates
+            small_allow.push(999_999_999); // unknown
+            small_allow.push(deleted[0]); // deleted
+            let small_set: std::collections::HashSet<u64> = ids[100..115].iter().copied().collect();
+            let rep_exact = idx.search_filtered(&q, 5, 64, &small_allow).unwrap();
+            assert_eq!(rep_exact.strategy, FilterStrategy::Exact);
+            assert!(rep_exact.is_exact());
+            assert_eq!(rep_exact.allowed_live, 15);
+            assert!((rep_exact.selectivity - 15.0 / (n - 50) as f64).abs() < 1e-9);
+            for qi in 0..30 {
+                let mut qn = q[qi * d..(qi + 1) * d].to_vec();
+                if metric == Metric::Cos {
+                    normalize(&mut qn);
+                }
+                let mut exact: Vec<(f32, u64)> = (100..115)
+                    .map(|j| {
+                        let mut rn = x[j * d..(j + 1) * d].to_vec();
+                        if metric == Metric::Cos {
+                            normalize(&mut rn);
+                        }
+                        (metric.distance(&qn, &rn), ids[j])
+                    })
+                    .collect();
+                exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let got: Vec<u64> = rep_exact.out.hits(qi).map(|(id, _)| id).collect();
+                assert_eq!(got.len(), 5);
+                assert!(got.iter().all(|id| small_set.contains(id)));
+                assert_eq!(got[0], exact[0].1, "{metric:?} exact top-1 mismatch on q {qi}");
+            }
+
+            // 2. Large allowlist (~50% selectivity) -> GraphWalk strategy, every ID allowed, high recall!
+            let large_allow: Vec<u64> = ids[50..].iter().step_by(2).copied().collect();
+            let large_set: std::collections::HashSet<u64> = large_allow.iter().copied().collect();
+            let rep_walk = idx.search_filtered(&q, 10, 80, &large_allow).unwrap();
+            assert_eq!(rep_walk.strategy, FilterStrategy::GraphWalk);
+            assert!(!rep_walk.is_exact());
+            assert_eq!(rep_walk.allowed_live, large_allow.len());
+            let mut hits = 0usize;
+            for qi in 0..30 {
+                let got: Vec<u64> = rep_walk.out.hits(qi).map(|(id, _)| id).collect();
+                assert_eq!(got.len(), 10);
+                let uniq: std::collections::HashSet<u64> = got.iter().copied().collect();
+                assert_eq!(uniq.len(), 10, "duplicate IDs in filtered walk result");
+                assert!(got.iter().all(|id| large_set.contains(id)));
+                let mut qn = q[qi * d..(qi + 1) * d].to_vec();
+                if metric == Metric::Cos {
+                    normalize(&mut qn);
+                }
+                let mut exact_d: Vec<f32> = (50..n)
+                    .step_by(2)
+                    .map(|j| {
+                        let mut rn = x[j * d..(j + 1) * d].to_vec();
+                        if metric == Metric::Cos {
+                            normalize(&mut rn);
+                        }
+                        metric.distance(&qn, &rn)
+                    })
+                    .collect();
+                let tenth = *exact_d.select_nth_unstable_by(9, |a, b| a.total_cmp(b)).1;
+                hits += rep_walk.out.dists[qi * 10..(qi + 1) * 10]
+                    .iter()
+                    .filter(|&&dd| effort::within_tie(metric, dd, tenth))
+                    .count()
+                    .min(10);
+            }
+            let rec = hits as f64 / 300.0;
+            assert!(rec >= 0.85, "{metric:?} cb={code_bits}: filtered GraphWalk recall@10 too low: {rec:.3}");
+
+            // 3. Edge cases: empty allowlist, unknown-only allowlist, m < k, nq == 0, invalid k/list_size.
+            let empty_rep = idx.search_filtered(&q[..d], 5, 32, &[]).unwrap();
+            assert_eq!(empty_rep.strategy, FilterStrategy::Exact);
+            assert_eq!(empty_rep.allowed_live, 0);
+            assert_eq!(empty_rep.out.hits(0).count(), 0);
+            let unk_rep = idx.search_filtered(&q[..d], 5, 32, &[999_999, deleted[1]]).unwrap();
+            assert_eq!(unk_rep.allowed_live, 0);
+            assert_eq!(unk_rep.out.hits(0).count(), 0);
+            let few_rep = idx.search_filtered(&q[..d], 10, 32, &ids[100..103]).unwrap();
+            assert_eq!(few_rep.out.hits(0).count(), 3);
+            assert_eq!(idx.search_filtered(&[], 5, 32, &large_allow).unwrap().out.queries(), 0);
+            assert!(idx.search_filtered(&q[..d], 0, 32, &large_allow).is_err());
+            assert!(idx.search_filtered(&q[..d], 10, 0, &large_allow).is_err());
+
+            // 4. Audit & usage isolation: filtered searches must NOT add spot checks or usage telemetry.
+            let spot_rep = idx.audit();
+            assert!(spot_rep.estimates.is_empty() && spot_rep.checks == 0, "filtered searches must be excluded from audit()");
+            assert_eq!(idx.usage().questions, 0, "filtered searches must not pollute OOD/hardness usage");
+
+            // 5. SSD mode (`Numbers::Ssd`) works identically for both Exact and GraphWalk.
+            let dir = std::env::temp_dir().join(format!("vindex-filtered-ssd-{metric:?}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            idx.save(&dir).unwrap();
+            let ssd = Index::load(&dir, crate::persist::Numbers::Ssd).unwrap();
+            let ssd_exact = ssd.search_filtered(&q[..3 * d], 5, 64, &small_allow).unwrap();
+            assert_eq!(ssd_exact.strategy, FilterStrategy::Exact);
+            assert_eq!(ssd_exact.out.ids, rep_exact.out.ids[..15]);
+            let ssd_walk = ssd.search_filtered(&q[..3 * d], 10, 80, &large_allow).unwrap();
+            assert_eq!(ssd_walk.strategy, FilterStrategy::GraphWalk);
+            assert_eq!(ssd_walk.out.ids, rep_walk.out.ids[..30]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 6. Clustered/isolated underfill rescue: even with tiny list_size=1 on a large allowlist,
+        //    filtered search must rescue and return full k distinct allowed IDs (never spurious -1 holes).
+        let mut cx = vec![0.0f32; 1000 * 2];
+        for i in 0..1000 {
+            cx[i * 2] = i as f32;
+        }
+        let cids: Vec<u64> = (0..1000).collect();
+        let mut cidx = Index::new(2, Metric::L2, Settings { r: 6, l_build: 16, code_bits: 8, tune: Tune::Off, learned_effort: false, ..Settings::default() }).unwrap();
+        cidx.build(&cx, &cids, None).unwrap();
+        let far_allow: Vec<u64> = (600..1000).collect();
+        let rescued = cidx.search_filtered(&[0.0, 0.0], 10, 1, &far_allow).unwrap();
+        assert_eq!(rescued.queries(), 1);
+        assert_eq!(rescued.hits(0).count(), 10, "underfill rescue must fill all k allowed hits");
+        assert!(rescued.hits(0).all(|(id, _)| id >= 600));
+        assert_eq!(rescued.rescued_queries, 1);
+        assert!(rescued.is_exact(), "all queries rescued -> exact");
     }
 
     #[test]

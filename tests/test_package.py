@@ -492,3 +492,100 @@ def test_k_aware_effort_and_high_recall_rerank(tmp_path):
     loaded = vindex.Index.load(folder, vectors="ram")
     assert loaded.effort_table(0.95, k=1) == (t1, cuts1)
     assert loaded.effort_table(0.95, k=100) == (t100, cuts100)
+
+
+def test_allowlist_filtering(tmp_path):
+    """Verify allow= filtering, search_filtered metadata, target rejection, input validation, and audit isolation."""
+    rng = np.random.default_rng(91)
+    x = rng.standard_normal((1000, 16), dtype=np.float32)
+    tq = rng.standard_normal((150, 16), dtype=np.float32)
+    q = rng.standard_normal((16, 16), dtype=np.float32)
+
+    idx = vindex.Index(16, metric="cos", r=16, l_build=48, tune="off", audit_budget=1e12, effort_questions=150)
+    idx.build(x, train_queries=tq)
+
+    # Small allowlist (numpy int64 + Python list/set) -> Exact strategy, recall == 1.0
+    small_ids = np.arange(10, 30, dtype=np.int64)
+    ids1, dists1, chk1, info1 = idx.search_filtered(q, small_ids, k=5, list_size=64, threads=2)
+    assert info1["strategy"] == "exact"
+    assert info1["exact"] is True
+    assert info1["allowed_live"] == 20
+    assert abs(info1["selectivity"] - 0.02) < 1e-9
+    assert ids1.shape == (16, 5)
+    assert set(ids1.ravel().tolist()).issubset(set(small_ids.tolist()))
+
+    # Drop-in search(..., allow=...) matches and accepts Python list / set / 1D query
+    ids_drop, _, _ = idx.search(q[0], k=5, allow=[10, 11, 12, 13, 14, 15, 10])
+    assert ids_drop.shape == (5,)
+    assert set(ids_drop.tolist()).issubset({10, 11, 12, 13, 14, 15})
+
+    # Large allowlist (50%) -> GraphWalk strategy, honest exact=False
+    large_ids = np.arange(0, 1000, 2, dtype=np.int64)
+    ids2, _, _, info2 = idx.search_filtered(q, large_ids, k=10, list_size=80, threads=2)
+    assert info2["strategy"] == "graph_walk"
+    assert info2["exact"] is False
+    assert info2["allowed_live"] == 500
+    assert set(ids2.ravel().tolist()).issubset(set(large_ids.tolist()))
+
+    # Explicit target= with allow= MUST raise ValueError (zero silent uncalibrated guarantees)
+    with pytest.raises(ValueError, match="target"):
+        idx.search(q[:2], k=5, target=0.95, allow=small_ids)
+
+    # Bad allow types / values rejected cleanly (including str, bytes, dict, memoryview, bogus __len__)
+    with pytest.raises(TypeError, match="bool"):
+        idx.search(q[0], k=5, allow=[True, False])
+    with pytest.raises(TypeError):
+        idx.search(q[0], k=5, allow="123")
+    with pytest.raises(TypeError):
+        idx.search(q[0], k=5, allow=b"\x01\x02")
+    with pytest.raises(TypeError):
+        idx.search(q[0], k=5, allow=bytearray(b"\x01\x02"))
+    with pytest.raises(TypeError):
+        idx.search(q[0], k=5, allow={1: "a"})
+    with pytest.raises(TypeError):
+        idx.search(q[0], k=5, allow=memoryview(b"\x01\x02"))
+    with pytest.raises(ValueError):
+        idx.search(q[0], k=5, allow=[-1, 5])
+    with pytest.raises(TypeError, match="allow"):
+        idx.search(q[0], k=5, allow=np.array([1.5, 2.5], dtype=np.float32))
+    with pytest.raises(TypeError, match="allow"):
+        idx.search(q[0], k=5, allow=np.array([1, 2], dtype=np.int32))
+
+    # Malicious __len__ hint (1<<62 / 1<<58) must NEVER panic or abort!
+    class _BogusLen:
+        def __init__(self, fake_len):
+            self._n = fake_len
+        def __len__(self):
+            return self._n
+        def __iter__(self):
+            return iter([10, 11, 12])
+
+    for fake_n in (1 << 58, 1 << 62):
+        ids_bogus, _, _, info_bogus = idx.search_filtered(q[0], _BogusLen(fake_n), k=2)
+        assert info_bogus["allowed_live"] == 3
+        assert info_bogus["rescued_queries"] == 0
+        assert set(ids_bogus.tolist()).issubset({10, 11, 12})
+
+    # Oversized range (range(sys.maxsize)) must fail fast with ValueError instead of exhausting RAM
+    import sys
+    with pytest.raises(ValueError, match="maximum supported length"):
+        idx.search_filtered(q[0], range(sys.maxsize), k=2)
+
+    # Empty allowlist returns -1 padding cleanly
+    ids_empty, dists_empty, _, info_empty = idx.search_filtered(q[0], [], k=5)
+    assert (ids_empty == -1).all()
+    assert np.isinf(dists_empty).all()
+    assert info_empty["allowed_live"] == 0
+
+    # Filtered searches are excluded from audit() and usage()
+    aud = idx.audit()
+    assert aud["accuracy"] == {} and aud["checks"] == 0 and aud["pending"] == 0
+    assert idx.usage()["questions"] == 0
+
+    # Works identically on read-only SSD load
+    folder = tmp_path / "filtered_ssd"
+    idx.save(folder)
+    ssd = vindex.Index.load(folder, vectors="ssd")
+    ids_ssd, _, _, info_ssd = ssd.search_filtered(q[:4], small_ids, k=5, list_size=64)
+    assert info_ssd["strategy"] == "exact"
+    assert np.array_equal(ids_ssd, ids1[:4])

@@ -60,6 +60,17 @@ impl SortedList {
         }
     }
 
+    /// Reclaim oversized TLS buffers after unusually large queries without thrashing ordinary searches.
+    pub(crate) fn shrink_if_large(&mut self) {
+        if self.e.capacity() > 4096 {
+            self.cap = 0;
+            self.size = 0;
+            self.cursor = 0;
+            self.e.clear();
+            self.e.shrink_to(1024);
+        }
+    }
+
     #[inline]
     pub fn insert(&mut self, d: f32, id: u32) {
         debug_assert!(id < OPENED);
@@ -168,15 +179,96 @@ pub struct Rerank {
     order: Vec<u64>,
 }
 
+/// Lightweight scratch for filtered graph walks (reused per thread, shrunk when oversized).
+#[derive(Default)]
+pub(crate) struct FilteredScratch {
+    slots: Vec<u32>,
+    kept: std::collections::BinaryHeap<u64>,
+    pending: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+    allowed: std::collections::BinaryHeap<u64>,
+}
+
+impl FilteredScratch {
+    pub fn shrink_if_large(&mut self) {
+        if self.slots.capacity() > 4096 {
+            self.slots.clear();
+            self.slots.shrink_to(1024);
+        }
+        if self.kept.capacity() > 4096 {
+            self.kept.clear();
+            self.kept.shrink_to(1024);
+        }
+        if self.pending.capacity() > 4096 {
+            self.pending.clear();
+            self.pending.shrink_to(1024);
+        }
+        if self.allowed.capacity() > 4096 {
+            self.allowed.clear();
+            self.allowed.shrink_to(1024);
+        }
+    }
+}
+
 /// Per-thread working memory, reused across searches.
 #[derive(Default)]
 pub struct Scratch {
     pub list: SortedList,
+    pub(crate) filtered: FilteredScratch,
     pub visited: Visited,
     /// Items opened by the walk (only recorded when building or deleting).
     pub pool: Vec<u32>,
     pub prep: crate::codes::Prepared,
     pub rerank: Rerank,
+}
+
+/// Compact internal slot-indexed bitset (1 bit per slot) for filtered search.
+pub(crate) struct SlotMask {
+    bits: Vec<u64>,
+}
+
+impl SlotMask {
+    pub fn try_new(n_slots: usize) -> Option<Self> {
+        let words = n_slots.div_ceil(64);
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(words).ok()?;
+        bits.resize(words, 0);
+        Some(SlotMask { bits })
+    }
+
+    /// Set `slot` in the mask; returns `true` if it was newly set (not a duplicate).
+    #[inline]
+    pub fn insert(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let prev = self.bits[word];
+        self.bits[word] = prev | bit;
+        (prev & bit) == 0
+    }
+
+    #[inline]
+    pub fn contains(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        let word = idx >> 6;
+        word < self.bits.len() && (self.bits[word] & (1u64 << (idx & 63))) != 0
+    }
+
+    /// Iterate all set slot indices in ascending order without allocating.
+    pub fn iter_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.bits.iter().enumerate().flat_map(|(wi, &w0)| {
+            let base = (wi as u32) << 6;
+            let mut w = w0;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    None
+                } else {
+                    let tz = w.trailing_zeros();
+                    w &= w - 1;
+                    Some(base + tz)
+                }
+            })
+        })
+    }
 }
 
 /// Put the start items in the list. Returns the checks made.
@@ -275,6 +367,171 @@ pub fn walk_with<S: Score, const CHECK_ALIVE: bool>(
         }
     }
     (checks, hops)
+}
+
+/// Encode `(dist, slot_or_seq)` into a totally ordered `u64` key (smaller distance first; NaN last).
+#[inline]
+pub(crate) fn pack_dist_key(d: f32, tag: u32) -> u64 {
+    let ord = if d.is_nan() {
+        u32::MAX
+    } else {
+        let bits = if d == 0.0 { 0u32 } else { d.to_bits() };
+        if bits >> 31 == 0 { bits ^ (1 << 31) } else { !bits }
+    };
+    (u64::from(ord) << 32) | u64::from(tag)
+}
+
+/// Decode a key packed with [`pack_dist_key`].
+#[inline]
+pub(crate) fn unpack_dist_key(key: u64) -> (f32, u32) {
+    let ord = (key >> 32) as u32;
+    let d = if ord == u32::MAX {
+        f32::NAN
+    } else {
+        let bits = if ord >> 31 != 0 { ord ^ (1 << 31) } else { !ord };
+        f32::from_bits(bits)
+    };
+    (d, key as u32)
+}
+
+/// Filtered Vamana walk using `O(log L)` heaps and rolling prefetch lookahead: traverses all alive vertices
+/// (so disallowed vertices still act as navigation bridges) while collecting up to `collect_cap` best
+/// allowed vertices into `out_list` (sorted ascending by distance). Returns total checks made.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_filtered<S: Score, const CHECK_ALIVE: bool>(
+    g: &Graph,
+    start: u32,
+    fs: &mut FilteredScratch,
+    out_list: &mut SortedList,
+    visited: &mut Visited,
+    mask: &SlotMask,
+    sc: &mut S,
+    limit: usize,
+    collect_cap: usize,
+) -> u64 {
+    fs.slots.clear();
+    fs.kept.clear();
+    fs.pending.clear();
+    fs.allowed.clear();
+
+    let push_nav = |fs: &mut FilteredScratch, id: u32, d: f32, limit: usize| {
+        let seq = fs.slots.len() as u32;
+        let key = pack_dist_key(d, seq);
+        if fs.kept.len() < limit {
+            fs.slots.push(id);
+            fs.kept.push(key);
+            fs.pending.push(std::cmp::Reverse(key));
+        } else if let Some(mut worst) = fs.kept.peek_mut() {
+            if key < *worst {
+                fs.slots.push(id);
+                *worst = key;
+                fs.pending.push(std::cmp::Reverse(key));
+            }
+        }
+    };
+    let push_allowed = |allowed: &mut std::collections::BinaryHeap<u64>, id: u32, d: f32, cap: usize| {
+        if cap == 0 {
+            return;
+        }
+        let key = pack_dist_key(d, id);
+        if allowed.len() < cap {
+            allowed.push(key);
+        } else if let Some(mut worst) = allowed.peek_mut() {
+            if key < *worst {
+                *worst = key;
+            }
+        }
+    };
+
+    let mut checks = 0u64;
+    if !visited.seen(start) {
+        visited.mark(start);
+        let d = sc.one(start);
+        checks += 1;
+        push_nav(fs, start, d, limit);
+        if (!CHECK_ALIVE || g.is_alive(start as usize)) && mask.contains(start) {
+            push_allowed(&mut fs.allowed, start, d, collect_cap);
+        }
+    }
+
+    let wide = sc.wide_row();
+    let ahead = crate::prefetch::lookahead();
+    let mut fresh = [0u32; 256];
+    let mut fd = [0f32; 256];
+
+    while let Some(std::cmp::Reverse(key)) = fs.pending.pop() {
+        if fs.kept.len() == limit && key > *fs.kept.peek().unwrap() {
+            fs.pending.clear();
+            break;
+        }
+        let node = fs.slots[(key as u32) as usize];
+        if let Some(&std::cmp::Reverse(next)) = fs.pending.peek() {
+            if fs.kept.len() < limit || next <= *fs.kept.peek().unwrap() {
+                g.prefetch_links(fs.slots[(next as u32) as usize] as usize);
+            }
+        }
+        for links in [g.links(node as usize), g.extra_links(node as usize)] {
+            let mut done = 0;
+            while done < links.len() {
+                let chunk = &links[done..(done + fresh.len()).min(links.len())];
+                done += chunk.len();
+                let mut m = 0;
+                for &c in chunk {
+                    let take = visited.visit(c) & (!CHECK_ALIVE || g.is_alive(c as usize));
+                    fresh[m] = c;
+                    m += take as usize;
+                }
+                if wide {
+                    if ahead > 0 {
+                        for &c in &fresh[..ahead.min(m)] {
+                            sc.fetch(c);
+                        }
+                    }
+                    let mut p = 0;
+                    while p < m {
+                        let end = (p + 4).min(m);
+                        if ahead > 0 {
+                            let pf_start = (p + ahead).min(m);
+                            let pf_end = (end + ahead).min(m);
+                            for &c in &fresh[pf_start..pf_end] {
+                                sc.fetch(c);
+                            }
+                        }
+                        sc.many(&fresh[p..end], &mut fd[p..end]);
+                        p = end;
+                    }
+                } else {
+                    for &c in &fresh[..m] {
+                        sc.fetch(c);
+                    }
+                    sc.many(&fresh[..m], &mut fd[..m]);
+                }
+                for j in 0..m {
+                    let id = fresh[j];
+                    let dist = fd[j];
+                    push_nav(fs, id, dist, limit);
+                    if mask.contains(id) {
+                        push_allowed(&mut fs.allowed, id, dist, collect_cap);
+                    }
+                }
+                checks += m as u64;
+            }
+        }
+    }
+
+    let mut best = std::mem::take(&mut fs.allowed).into_vec();
+    best.sort_unstable();
+    out_list.reset(best.len().max(1));
+    out_list.size = best.len();
+    out_list.cursor = 0;
+    for (dst, &key) in out_list.e.iter_mut().zip(&best) {
+        let (d, id) = unpack_dist_key(key);
+        *dst = Entry { d, tag: id };
+    }
+    best.clear();
+    fs.allowed = std::collections::BinaryHeap::from(best);
+    fs.shrink_if_large();
+    checks
 }
 
 #[inline]

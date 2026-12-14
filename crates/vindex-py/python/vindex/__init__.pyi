@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from os import PathLike
 from typing import Any, Literal
 
@@ -97,13 +98,26 @@ class Index:
         list_size: int | None = None,
         target: float | None = None,
         threads: int = 1,
+        allow: NDArray[np.int64] | Iterable[int] | None = None,
     ) -> tuple[NDArray[np.int64], NDArray[np.float32], NDArray[np.uint64]] | tuple[NDArray[np.int64], NDArray[np.float32], int]:
         """Search for the `k` nearest items.
 
         Accepts a 2D `(nq, dim)` batch (returning `(nq, k)` ids, `(nq, k)` dists, `(nq,)` checks)
         or a 1D `(dim,)` single query (returning `(k,)` ids, `(k,)` dists, and scalar `int` checks).
         When both `list_size` and `target` are `None`, uses `target=0.95` if calibrated and `k <= 100`, else `list_size=max(100, 2*k)`.
+        Pass `allow` for constrained ID-allowlist filtering (incompatible with `target`).
         """
+        ...
+
+    def search_filtered(
+        self,
+        q: NDArray[np.float32],
+        allow: NDArray[np.int64] | Iterable[int],
+        k: int = 10,
+        list_size: int | None = None,
+        threads: int = 1,
+    ) -> tuple[NDArray[np.int64], NDArray[np.float32], NDArray[np.uint64], dict[str, Any]] | tuple[NDArray[np.int64], NDArray[np.float32], int, dict[str, Any]]:
+        """Constrained ID-allowlist search returning `(ids, dists, checks, info)` with explicit strategy/selectivity metadata."""
         ...
 
     def adapt_queries(
