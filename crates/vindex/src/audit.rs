@@ -234,13 +234,14 @@ impl SpotChecks {
             .collect()
     }
 
-    /// Whether a `k=10` target's estimate falls below it by more than its margin. Only `k=10` triggers
-    /// automatic relearning because the learned effort table calibrates recall@10; non-10 targets are still
-    /// reported in `estimates()` without causing futile relearn loops. Above target is left alone: it can be
-    /// the table's floor (every group already at the smallest list), which learning again cannot lower.
+    /// Whether a calibrated anchor (`k ∈ {1, 10, 100}`) target's estimate falls below its target by more
+    /// than its margin. Interpolated non-anchor `k` values are still reported in `estimates()` without
+    /// causing futile relearn loops. Above target is left alone: it can be the table's floor.
     pub fn target_missed(&self) -> bool {
         self.estimates().iter().any(|e| {
-            if e.label.contains("(k=") {
+            let is_calibrated_anchor =
+                !e.label.contains("(k=") || e.label.ends_with("(k=1)") || e.label.ends_with("(k=100)");
+            if !is_calibrated_anchor {
                 return false;
             }
             let target = parse_target_label(&e.label).filter(|t| t.is_finite() && (0.0..=1.0).contains(t));

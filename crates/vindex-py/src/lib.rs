@@ -245,6 +245,7 @@ fn vindex_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(research::debug_search_graph, m)?)?;
     }
     m.add_function(wrap_pyfunction!(simd_backend, m)?)?;
+    m.add("MAX_CALIBRATED_K", ::vindex::MAX_CALIBRATED_K)?;
     m.add_class::<PyIndex>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
@@ -571,10 +572,10 @@ impl PyIndex {
             let g = self.read()?;
             let inner: &::vindex::Index = &g;
             let effort = explicit_effort.unwrap_or_else(|| {
-                if inner.has_learned_effort() {
+                if inner.has_learned_effort() && k <= ::vindex::MAX_CALIBRATED_K {
                     ::vindex::Effort::Target(0.95)
                 } else {
-                    ::vindex::Effort::List(100.max(k))
+                    ::vindex::Effort::List(k.saturating_mul(2).max(100))
                 }
             });
             match pool {
@@ -987,9 +988,10 @@ impl PyIndex {
         })
     }
 
-    /// List size per hardness bin (hardest first) and bin cut points for a target recall.
-    fn effort_table(&self, py: Python<'_>, target: f64) -> PyResult<(Vec<usize>, Vec<f32>)> {
-        py.detach(|| self.read()?.effort_table(target).map_err(to_py))
+    /// List size per hardness bin (hardest first) and bin cut points for a target recall at `k` (`1..=100`).
+    #[pyo3(signature = (target, k=10))]
+    fn effort_table(&self, py: Python<'_>, target: f64, k: usize) -> PyResult<(Vec<usize>, Vec<f32>)> {
+        py.detach(|| self.read()?.effort_table_for_k(target, k).map_err(to_py))
     }
 
     /// Current build progress (`phase`, `step`, `done`, `total`). Safe to poll while `build` runs.

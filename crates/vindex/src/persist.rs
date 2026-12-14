@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::audit::SpotChecks;
 use crate::codes::Codes;
-use crate::effort::Learned;
+use crate::effort::{KTable, Learned, MAX_CALIBRATED_K};
 use crate::graph::{ExtraLinks, Graph};
 use crate::index::{
     BuildSpaceKind, Calibrated, Effort, Error, Index, Monitor, Repair, Result, Settings, Switch, Tune, NO_ID,
@@ -24,11 +24,14 @@ use crate::store::Store;
 use crate::usage::Usage;
 
 const MAGIC: &[u8; 8] = b"VINDEX\0\0";
+const EFFORT_K_MAGIC: &[u8; 4] = b"VIXK";
 /// Version 2 appends extensible key=value metadata at the end of `meta.bin` while keeping version 1 folders readable.
 const VERSION: u32 = 2;
 
 /// Cap metadata/JSON files at 16 MiB so a crafted file cannot OOM `load`.
 const MAX_META_BYTES: u64 = 16 << 20;
+/// Cap `effort_k.bin` at 64 KiB (real multi-k tables are < 4 KiB).
+const MAX_EFFORT_K_BYTES: u64 = 64 << 10;
 
 /// Legacy flat-folder filenames removed only AFTER a new atomic `CURRENT` snapshot is durable.
 const LEGACY_FLAT_FILES: &[&str] = &[
@@ -46,6 +49,7 @@ const LEGACY_FLAT_FILES: &[&str] = &[
     "usage.json",
     "tuning.json",
     "checked_q.f32",
+    "effort_k.bin",
 ];
 
 /// Where the full numbers go when loading.
@@ -249,16 +253,20 @@ fn check_non_sparse(_fmeta: &fs::Metadata, _size: usize, _label: &str) -> Result
 
 /// Read a small metadata/JSON file safely (regular file only, capped at `MAX_META_BYTES`).
 fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>> {
+    read_bounded_limit(path, label, MAX_META_BYTES)
+}
+
+fn read_bounded_limit(path: &Path, label: &str, max_bytes: u64) -> Result<Vec<u8>> {
     let (f, fmeta) = open_regular_meta(path, label)?;
     let size = file_size(&fmeta, label)?;
-    if fmeta.len() > MAX_META_BYTES {
-        return Err(Error(format!("{label}: exceeds maximum size of {MAX_META_BYTES} bytes")));
+    if fmeta.len() > max_bytes {
+        return Err(Error(format!("{label}: exceeds maximum size of {max_bytes} bytes")));
     }
     let mut buf = Vec::new();
     buf.try_reserve_exact(size).map_err(|_| Error(format!("{label}: allocation too large")))?;
-    f.take(MAX_META_BYTES + 1).read_to_end(&mut buf).map_err(|e| Error(format!("{label}: {e}")))?;
-    if buf.len() as u64 > MAX_META_BYTES {
-        return Err(Error(format!("{label}: exceeds maximum size of {MAX_META_BYTES} bytes")));
+    f.take(max_bytes + 1).read_to_end(&mut buf).map_err(|e| Error(format!("{label}: {e}")))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(Error(format!("{label}: exceeds maximum size of {max_bytes} bytes")));
     }
     Ok(buf)
 }
@@ -855,6 +863,28 @@ impl Index {
             st.write("tuning.json", &json)?;
         }
         st.write("checked_q.f32", as_bytes(&checked_q))?;
+        if let Some(c) = calib_snap.as_deref() {
+            if c.table.has_k_calibration() {
+                let write_kt = |kw: &mut W, opt: &Option<KTable>| match opt {
+                    Some(kt) => {
+                        kw.u32(1);
+                        kw.u64(kt.k as u64);
+                        kw.u64(kt.questions as u64);
+                        kw.usizes(&kt.levels);
+                        kw.f64s(&kt.correct);
+                        kw.f64s(&kt.checks);
+                    }
+                    None => kw.u32(0),
+                };
+                let mut kw = W(Vec::new());
+                kw.0.extend_from_slice(EFFORT_K_MAGIC);
+                kw.u32(1);
+                kw.u32(0x0102_0304);
+                write_kt(&mut kw, &c.table.k1);
+                write_kt(&mut kw, &c.table.k100);
+                st.write("effort_k.bin", &kw.0)?;
+            }
+        }
         st.write("meta.bin", &w.0)?;
         st.commit()
     }
@@ -905,7 +935,7 @@ impl Index {
             1 => Some((r.f32s()?, r.f32s()?)),
             _ => return Err(Error("meta.bin: invalid code presence tag".into())),
         };
-        let effort = match r.u32()? {
+        let mut effort = match r.u32()? {
             0 => None,
             1 => Some(Learned {
                 cuts: r.f32s()?,
@@ -913,6 +943,8 @@ impl Index {
                 correct: r.f64s()?,
                 checks: r.f64s()?,
                 questions: r.usize_checked("effort questions")?,
+                k1: None,
+                k100: None,
             }),
             _ => return Err(Error("meta.bin: invalid effort presence tag".into())),
         };
@@ -944,7 +976,9 @@ impl Index {
         if start as usize >= n || n_free.checked_add(n_pending).is_none_or(|t| t > n) {
             return Err(Error("meta.bin: start or free slots out of range".into()));
         }
-        if let Some(ref e) = effort {
+        let ek_path = dir.join("effort_k.bin");
+        let mut ek_size_bytes = 0usize;
+        if let Some(ref mut e) = effort {
             let nl = e.levels.len();
             let want = nl.checked_mul(crate::effort::N_BINS);
             let max_level = n.max(100_000);
@@ -959,6 +993,68 @@ impl Index {
                 || e.checks.iter().any(|&v| !v.is_finite() || v < 0.0)
             {
                 return Err(Error("meta.bin: learned effort table is damaged".into()));
+            }
+            match fs::symlink_metadata(&ek_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(Error(format!("effort_k.bin: {err}"))),
+                Ok(lmeta) => {
+                    let sz = file_size(&lmeta, "effort_k.bin")?;
+                    if let Some(budget) = opts.max_memory_bytes {
+                        if sz > budget {
+                            return Err(Error(format!("effort_k.bin ({sz} bytes) exceeds max_memory_bytes ({budget})")));
+                        }
+                    }
+                    ek_size_bytes = sz;
+                    let ek_bytes = read_bounded_limit(&ek_path, "effort_k.bin", MAX_EFFORT_K_BYTES)?;
+                    let mut kr = R { b: &ek_bytes, at: 0 };
+                    if kr.take(4)? != EFFORT_K_MAGIC || kr.u32()? != 1 || kr.u32()? != 0x0102_0304 {
+                        return Err(Error("effort_k.bin: bad header".into()));
+                    }
+                    let read_kt = |kr: &mut R<'_>, is_k1: bool| -> Result<Option<KTable>> {
+                        match kr.u32()? {
+                            0 => Ok(None),
+                            1 => {
+                                let k = kr.usize_checked("effort_k k")?;
+                                let questions = kr.usize_checked("effort_k questions")?;
+                                let levels = kr.usizes()?;
+                                let correct = kr.f64s()?;
+                                let checks = kr.f64s()?;
+                                let kl = levels.len();
+                                let kwant = kl.checked_mul(crate::effort::N_BINS);
+                                let k_ok = if is_k1 { k == 1 } else { k > 10 && k <= MAX_CALIBRATED_K };
+                                let max_corr = (k as f64) * (questions as f64);
+                                if !k_ok
+                                    || questions == 0
+                                    || kl == 0
+                                    || kl > crate::effort::L_GRID.len() + 1
+                                    || levels.iter().any(|&l| l == 0 || l > max_level)
+                                    || levels[0] < k
+                                    || !levels.windows(2).all(|w| w[0] < w[1])
+                                    || kwant.is_none_or(|w| correct.len() != w || checks.len() != w)
+                                    || correct.iter().any(|&v| !v.is_finite() || v < 0.0 || v > max_corr + 1e-6)
+                                    || checks.iter().any(|&v| !v.is_finite() || v < 0.0)
+                                {
+                                    return Err(Error("effort_k.bin: table is damaged".into()));
+                                }
+                                Ok(Some(KTable { k, questions, levels, correct, checks }))
+                            }
+                            _ => Err(Error("effort_k.bin: invalid presence tag".into())),
+                        }
+                    };
+                    let k1 = read_kt(&mut kr, true)?;
+                    let k100 = read_kt(&mut kr, false)?;
+                    if kr.at != kr.b.len() {
+                        return Err(Error("effort_k.bin: unexpected trailing bytes".into()));
+                    }
+                    e.k1 = k1;
+                    e.k100 = k100;
+                }
+            }
+        } else {
+            match fs::symlink_metadata(&ek_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(Error(format!("effort_k.bin: {err}"))),
+                Ok(_) => return Err(Error("effort_k.bin present without an effort table in meta.bin".into())),
             }
         }
 
@@ -1012,6 +1108,7 @@ impl Index {
                 }
                 Ok(())
             };
+            add(ek_size_bytes)?;
             add(cap_slots.checked_mul(4).ok_or_else(|| Error("graph bytes overflow".into()))?)?;
             add(cap.checked_mul(5).ok_or_else(|| Error("graph meta overflow".into()))?)?; // deg + alive
             add(cap.checked_mul(8).ok_or_else(|| Error("ids bytes overflow".into()))?)?;

@@ -214,6 +214,65 @@ fn persistence_corruption_gauntlet_never_panics_or_ooms() {
 }
 
 #[test]
+fn effort_k_bin_rejects_corruption_bounds_and_symlinks() {
+    let d = 8;
+    let (idx, _) = build_rich_index(d);
+    let dir = tmp_dir("effort_k_corrupt");
+    idx.save(&dir).unwrap();
+    let snap = active_snapshot_dir(&dir);
+    let ek_path = snap.join("effort_k.bin");
+    assert!(ek_path.exists(), "expected effort_k.bin for calibrated index");
+    let orig = fs::read(&ek_path).unwrap();
+
+    // 1. Bad magic rejected
+    let mut bad_magic = orig.clone();
+    bad_magic[0] ^= 0xFF;
+    fs::write(&ek_path, &bad_magic).unwrap();
+    assert!(Index::load(&dir, Numbers::Ram).is_err());
+
+    // 2. Trailing bytes rejected
+    let mut trailing = orig.clone();
+    trailing.push(0);
+    fs::write(&ek_path, &trailing).unwrap();
+    assert!(Index::load(&dir, Numbers::Ram).is_err());
+
+    // 3. Oversized (> 64 KiB) rejected
+    fs::write(&ek_path, vec![0u8; 70 * 1024]).unwrap();
+    assert!(Index::load(&dir, Numbers::Ram).is_err());
+
+    // 4. Tiny max_memory_bytes rejects effort_k.bin before allocating
+    fs::write(&ek_path, &orig).unwrap();
+    assert!(Index::load_with_options(&dir, Numbers::Ram, LoadOptions { max_memory_bytes: Some(16) }).is_err());
+
+    // 5. Removing effort_k.bin falls back cleanly to legacy v2 k=10 scaling
+    fs::remove_file(&ek_path).unwrap();
+    let legacy = Index::load(&dir, Numbers::Ram).unwrap();
+    assert!(legacy.effort_table_for_k(0.95, 100).is_ok());
+
+    // 6. Symlinked effort_k.bin rejected on unix
+    #[cfg(unix)]
+    {
+        let target = dir.join("decoy.bin");
+        fs::write(&target, &orig).unwrap();
+        std::os::unix::fs::symlink(&target, &ek_path).unwrap();
+        assert!(Index::load(&dir, Numbers::Ram).is_err());
+    }
+
+    // 7. effort_k.bin present on an index without an effort table is rejected
+    let dir_no_eff = tmp_dir("effort_k_orphan");
+    let mut idx_plain = Index::new(d, Metric::Cos, Settings { learned_effort: false, tune: Tune::Off, ..Settings::default() }).unwrap();
+    let x: Vec<f32> = (0..64 * d).map(|i| ((i * 17) % 101) as f32 * 0.01).collect();
+    idx_plain.build_auto_ids(&x, None).unwrap();
+    idx_plain.save(&dir_no_eff).unwrap();
+    let snap_plain = active_snapshot_dir(&dir_no_eff);
+    fs::write(snap_plain.join("effort_k.bin"), &orig).unwrap();
+    assert!(Index::load(&dir_no_eff, Numbers::Ram).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_no_eff);
+}
+
+#[test]
 fn concurrent_search_audit_relearn_save_and_ssd_reader_isolation() {
     let d = 8;
     let (idx, tq) = build_rich_index(d);
