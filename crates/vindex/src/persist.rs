@@ -53,7 +53,7 @@ const LEGACY_FLAT_FILES: &[&str] = &[
 ];
 
 /// Where the full numbers go when loading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Numbers {
     /// Read into memory: searches and changes.
     Ram,
@@ -62,7 +62,7 @@ pub enum Numbers {
 }
 
 /// Options controlling [`Index::load_with_options`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct LoadOptions {
     /// Optional upper bound on estimated peak RAM bytes allocated during load (excluding memory-mapped
     /// `numbers.f32` bytes in [`Numbers::Ssd`] mode). Recommended when loading untrusted index folders.

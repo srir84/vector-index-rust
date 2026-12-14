@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use numpy::ndarray::Array2;
-use numpy::{Element, IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    Element, IntoPyArray, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArray, PyUntypedArrayMethods,
+};
 #[cfg(feature = "research")]
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -23,10 +26,216 @@ fn to_py(e: ::vindex::Error) -> PyErr {
     PyValueError::new_err(e.message().to_string())
 }
 
+fn dtype_needs_swap(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let bo: String = dtype.getattr("byteorder")?.extract()?;
+    if cfg!(target_endian = "little") {
+        Ok(bo == ">")
+    } else {
+        Ok(bo == "<")
+    }
+}
+
+fn copy_slice_fallible<T: Copy>(slice: &[T], what: &str) -> PyResult<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(slice.len())
+        .map_err(|_| PyValueError::new_err(format!("{what} allocation too large")))?;
+    out.extend_from_slice(slice);
+    Ok(out)
+}
+
+fn convert_u16_to_f32(slice: &[u16], is_bf16: bool, swap: bool, what: &str) -> PyResult<Vec<f32>> {
+    use ::vindex::__internal::{bf16_to_f32, f16_to_f32};
+    let mut out = Vec::new();
+    out.try_reserve_exact(slice.len())
+        .map_err(|_| PyValueError::new_err(format!("{what} allocation too large")))?;
+    match (is_bf16, swap) {
+        (false, false) => out.extend(slice.iter().map(|&u| f16_to_f32(u))),
+        (false, true) => out.extend(slice.iter().map(|&u| f16_to_f32(u.swap_bytes()))),
+        (true, false) => out.extend(slice.iter().map(|&u| bf16_to_f32(u))),
+        (true, true) => out.extend(slice.iter().map(|&u| bf16_to_f32(u.swap_bytes()))),
+    }
+    Ok(out)
+}
+
+/// Classify a NumPy array's genuine C-level descriptor (`PyArray_Descr`) for boundary conversion.
+/// Reading `arr.dtype()` via `PyUntypedArray` prevents Python `ndarray` subclasses from spoofing `.dtype`.
+#[derive(Clone, Copy)]
+enum FloatInputKind {
+    F32,
+    F16 { swap: bool },
+    Bf16 { swap: bool },
+}
+
+fn classify_untyped_float(arr: &Bound<'_, PyUntypedArray>, what: &str) -> PyResult<FloatInputKind> {
+    let dtype = arr.dtype();
+    let dt: String = dtype.getattr("name")?.extract()?;
+    match dt.as_str() {
+        "float32" => Ok(FloatInputKind::F32),
+        "float16" | "bfloat16" => {
+            let itemsize = dtype.itemsize();
+            let has_fields = !dtype.getattr("fields")?.is_none();
+            let has_subdtype = !dtype.getattr("subdtype")?.is_none();
+            if itemsize != 2 || has_fields || has_subdtype {
+                return Err(PyTypeError::new_err(format!(
+                    "{what} must have scalar dtype float32, float16, or bfloat16, got {dt}"
+                )));
+            }
+            let swap = dtype_needs_swap(dtype.as_any())?;
+            if dt == "float16" {
+                Ok(FloatInputKind::F16 { swap })
+            } else {
+                Ok(FloatInputKind::Bf16 { swap })
+            }
+        }
+        _ => Err(PyTypeError::new_err(format!(
+            "{what} must have dtype float32, float16, or bfloat16, got {dt}"
+        ))),
+    }
+}
+
+/// Materialize an already C-level-validated 1D or 2D `PyUntypedArray` of `float32`/`float16`/`bfloat16`
+/// into a C-contiguous `Vec<f32>`. Caller has already verified `ndim` and `shape` before any allocation.
+fn materialize_f32_untyped<'py>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyUntypedArray>,
+    kind: FloatInputKind,
+    ndim: usize,
+    what: &str,
+) -> PyResult<Vec<f32>> {
+    let np = py.import("numpy")?;
+    let obj = arr.as_any();
+    match kind {
+        FloatInputKind::F32 => {
+            let f32_dt = np.getattr("float32")?;
+            let req = np.call_method1("require", (obj, f32_dt, ("C", "A", "E")))?;
+            if ndim == 2 {
+                let a: PyReadonlyArray2<'py, f32> = req.extract()?;
+                let slice = a
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous float32")))?;
+                copy_slice_fallible(slice, what)
+            } else {
+                let a: PyReadonlyArray1<'py, f32> = req.extract()?;
+                let slice = a
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous float32")))?;
+                copy_slice_fallible(slice, what)
+            }
+        }
+        FloatInputKind::F16 { swap } | FloatInputKind::Bf16 { swap } => {
+            let is_bf16 = matches!(kind, FloatInputKind::Bf16 { .. });
+            let req = np.call_method1("require", (obj, py.None(), ("C", "A", "E")))?;
+            let u16_view = req.call_method1("view", (np.getattr("uint16")?,))?;
+            if ndim == 2 {
+                let a: PyReadonlyArray2<'py, u16> = u16_view.extract()?;
+                let slice = a
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous 16-bit floats")))?;
+                convert_u16_to_f32(slice, is_bf16, swap, what)
+            } else {
+                let a: PyReadonlyArray1<'py, u16> = u16_view.extract()?;
+                let slice = a
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous 16-bit floats")))?;
+                convert_u16_to_f32(slice, is_bf16, swap, what)
+            }
+        }
+    }
+}
+
+/// Extract a 2D NumPy `float32`, `float16`, or `bfloat16` array into an owned C-contiguous `Vec<f32>`.
+/// Validates C-level dtype, `ndim == 2`, and `expected_cols` (if provided) BEFORE materializing or allocating.
+fn extract_f32_2d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    expected_cols: Option<usize>,
+    allow_empty_zero_cols: bool,
+    what: &str,
+) -> PyResult<(usize, usize, Vec<f32>)> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f32>>() {
+        let shape = arr.shape();
+        let (rows, cols) = (shape[0], shape[1]);
+        if let Some(dim) = expected_cols {
+            if cols != dim && !(allow_empty_zero_cols && rows == 0 && cols == 0) {
+                return Err(PyValueError::new_err(format!("{what} has {cols} columns; this index has {dim}")));
+            }
+        }
+        if arr.is_c_contiguous() && (arr.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            if let Ok(slice) = arr.as_slice() {
+                return Ok((rows, cols, copy_slice_fallible(slice, what)?));
+            }
+        }
+    }
+    let Ok(untyped) = obj.cast::<PyUntypedArray>() else {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be a 2D numpy float32 (or float16/bfloat16) array"
+        )));
+    };
+    let kind = classify_untyped_float(untyped, what)?;
+    let ndim = untyped.ndim();
+    if ndim != 2 {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be a 2D numpy float32 (or float16/bfloat16) array, got {ndim}D"
+        )));
+    }
+    let shape = untyped.shape();
+    let (rows, cols) = (shape[0], shape[1]);
+    if let Some(dim) = expected_cols {
+        if cols != dim && !(allow_empty_zero_cols && rows == 0 && cols == 0) {
+            return Err(PyValueError::new_err(format!("{what} has {cols} columns; this index has {dim}")));
+        }
+    }
+    let data = materialize_f32_untyped(py, untyped, kind, 2, what)?;
+    Ok((rows, cols, data))
+}
+
+/// Extract a 1D NumPy `float32`, `float16`, or `bfloat16` array into an owned C-contiguous `Vec<f32>`.
+/// Validates C-level dtype, `ndim == 1`, and `expected_len` (if provided) BEFORE materializing or allocating.
+fn extract_f32_1d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    expected_len: Option<usize>,
+    what: &str,
+) -> PyResult<Vec<f32>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
+        let len = arr.shape()[0];
+        if let Some(dim) = expected_len {
+            if len != dim {
+                return Err(PyValueError::new_err(format!("{what} has {len} elements; this index has {dim}")));
+            }
+        }
+        if arr.is_c_contiguous() && (arr.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            if let Ok(slice) = arr.as_slice() {
+                return copy_slice_fallible(slice, what);
+            }
+        }
+    }
+    let Ok(untyped) = obj.cast::<PyUntypedArray>() else {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be a 1D numpy float32 (or float16/bfloat16) array"
+        )));
+    };
+    let kind = classify_untyped_float(untyped, what)?;
+    let ndim = untyped.ndim();
+    if ndim != 1 {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be a 1D numpy float32 (or float16/bfloat16) array, got {ndim}D"
+        )));
+    }
+    let len = untyped.shape()[0];
+    if let Some(dim) = expected_len {
+        if len != dim {
+            return Err(PyValueError::new_err(format!("{what} has {len} elements; this index has {dim}")));
+        }
+    }
+    materialize_f32_untyped(py, untyped, kind, 1, what)
+}
+
 /// Normalize a 2D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `(rows, cols, Vec<T>)`
 /// before releasing the GIL.
 /// - Fast path (aligned & C-contiguous): copies directly via NumPy C-API flags/pointer with zero Python calls.
 /// - Slow path (Fortran, strided, or unaligned): delegates safely to `np.require(..., requirements=("C", "A"))`.
+#[cfg(feature = "research")]
 fn extract_c_2d<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -38,7 +247,7 @@ fn extract_c_2d<'py, T: Element + Copy>(
         let (rows, cols) = (shape[0], shape[1]);
         if arr.is_c_contiguous() && (arr.data() as usize).is_multiple_of(std::mem::align_of::<T>()) {
             if let Ok(slice) = arr.as_slice() {
-                return Ok((rows, cols, slice.to_vec()));
+                return Ok((rows, cols, copy_slice_fallible(slice, what)?));
             }
         }
     }
@@ -59,11 +268,10 @@ fn extract_c_2d<'py, T: Element + Copy>(
     let arr: PyReadonlyArray2<'py, T> = req.extract()?;
     let shape = arr.shape();
     let (rows, cols) = (shape[0], shape[1]);
-    let data = arr
+    let slice = arr
         .as_slice()
-        .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?
-        .to_vec();
-    Ok((rows, cols, data))
+        .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?;
+    Ok((rows, cols, copy_slice_fallible(slice, what)?))
 }
 
 /// Normalize a 1D NumPy array of exact dtype `dtype_name` into an owned, aligned C-order `Vec<T>` before releasing the GIL.
@@ -76,30 +284,29 @@ fn extract_c_1d<'py, T: Element + Copy>(
     if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
         if arr.is_c_contiguous() && (arr.data() as usize).is_multiple_of(std::mem::align_of::<T>()) {
             if let Ok(slice) = arr.as_slice() {
-                return Ok(slice.to_vec());
+                return copy_slice_fallible(slice, what);
             }
         }
     }
-    let np = py.import("numpy")?;
-    let ndarray = np.getattr("ndarray")?;
-    if !obj.is_instance(&ndarray)? {
+    let Ok(untyped) = obj.cast::<PyUntypedArray>() else {
         return Err(PyTypeError::new_err(format!("{what} must be a 1D numpy {dtype_name} array")));
-    }
-    let dt = obj.getattr("dtype")?.getattr("name")?.extract::<String>()?;
+    };
+    let dt: String = untyped.dtype().getattr("name")?.extract()?;
     if dt != dtype_name {
         return Err(PyTypeError::new_err(format!("{what} must have dtype {dtype_name}, got {dt}")));
     }
-    let ndim: usize = obj.getattr("ndim")?.extract()?;
+    let ndim = untyped.ndim();
     if ndim != 1 {
         return Err(PyTypeError::new_err(format!("{what} must be a 1D numpy {dtype_name} array, got {ndim}D")));
     }
-    let req = np.call_method1("require", (obj, py.None(), ("C", "A")))?;
+    let np = py.import("numpy")?;
+    let target_dt = np.getattr(dtype_name)?;
+    let req = np.call_method1("require", (obj, target_dt, ("C", "A", "E")))?;
     let arr: PyReadonlyArray1<'py, T> = req.extract()?;
-    let data = arr
+    let slice = arr
         .as_slice()
-        .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?
-        .to_vec();
-    Ok(data)
+        .map_err(|_| PyValueError::new_err(format!("{what} could not be materialized as C-contiguous {dtype_name}")))?;
+    copy_slice_fallible(slice, what)
 }
 
 fn id_of(id: i64) -> PyResult<u64> {
@@ -108,11 +315,33 @@ fn id_of(id: i64) -> PyResult<u64> {
 
 fn extract_ids_u64_named(py: Python<'_>, ids: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u64>> {
     let raw = extract_c_1d::<i64>(py, ids, "int64", name)?;
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(raw.len())
+        .map_err(|_| PyValueError::new_err(format!("{name} allocation too large")))?;
     for id in raw {
         out.push(id_of(id)?);
     }
     Ok(out)
+}
+
+/// Validate a 1D `int64` NumPy array's C-level dtype, `ndim == 1`, and expected length BEFORE materializing it.
+fn precheck_1d_i64_len(obj: &Bound<'_, PyAny>, expected_len: usize, name: &str) -> PyResult<()> {
+    let Ok(untyped) = obj.cast::<PyUntypedArray>() else {
+        return Err(PyTypeError::new_err(format!("{name} must be a 1D numpy int64 array")));
+    };
+    let dt: String = untyped.dtype().getattr("name")?.extract()?;
+    if dt != "int64" {
+        return Err(PyTypeError::new_err(format!("{name} must have dtype int64, got {dt}")));
+    }
+    let ndim = untyped.ndim();
+    if ndim != 1 {
+        return Err(PyTypeError::new_err(format!("{name} must be a 1D numpy int64 array, got {ndim}D")));
+    }
+    let len = untyped.shape()[0];
+    if len != expected_len {
+        return Err(PyValueError::new_err(format!("{name} has {len} entries; x has {expected_len} rows")));
+    }
+    Ok(())
 }
 
 fn extract_ids_u64(py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
@@ -483,57 +712,191 @@ impl PyIndex {
             self.check_cols(cols, "q")?;
             if arr2.is_c_contiguous() && (arr2.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
                 if let Ok(slice) = arr2.as_slice() {
-                    return Ok((false, rows, slice.to_vec()));
+                    return Ok((false, rows, copy_slice_fallible(slice, "q")?));
                 }
             }
-            let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
-            self.check_cols(cols, "q")?;
-            return Ok((false, rows, data));
-        }
-        if let Ok(arr1) = q.extract::<PyReadonlyArray1<'py, f32>>() {
+        } else if let Ok(arr1) = q.extract::<PyReadonlyArray1<'py, f32>>() {
             let len = arr1.shape()[0];
             if len != self.dim {
                 return Err(PyValueError::new_err(format!("q has {len} elements; this index has {}", self.dim)));
             }
             if arr1.is_c_contiguous() && (arr1.data() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
                 if let Ok(slice) = arr1.as_slice() {
-                    return Ok((true, 1, slice.to_vec()));
+                    return Ok((true, 1, copy_slice_fallible(slice, "q")?));
                 }
             }
-            let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
-            return Ok((true, 1, data));
         }
-        let np = py.import("numpy")?;
-        let ndarray = np.getattr("ndarray")?;
-        if !q.is_instance(&ndarray)? {
-            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 array"));
-        }
-        let dt = q.getattr("dtype")?.getattr("name")?.extract::<String>()?;
-        if dt != "float32" {
-            return Err(PyTypeError::new_err(format!("q must have dtype float32, got {dt}")));
-        }
-        let ndim: usize = q.getattr("ndim")?.extract()?;
+        let Ok(untyped) = q.cast::<PyUntypedArray>() else {
+            return Err(PyTypeError::new_err("q must be a 1D or 2D numpy float32 (or float16/bfloat16) array"));
+        };
+        let kind = classify_untyped_float(untyped, "q")?;
+        let ndim = untyped.ndim();
         match ndim {
             2 => {
-                let (rows, cols, data) = extract_c_2d::<f32>(py, q, "float32", "q")?;
+                let shape = untyped.shape();
+                let (rows, cols) = (shape[0], shape[1]);
                 self.check_cols(cols, "q")?;
+                let data = materialize_f32_untyped(py, untyped, kind, 2, "q")?;
                 Ok((false, rows, data))
             }
             1 => {
-                let data = extract_c_1d::<f32>(py, q, "float32", "q")?;
-                if data.len() != self.dim {
-                    return Err(PyValueError::new_err(format!(
-                        "q has {} elements; this index has {}",
-                        data.len(),
-                        self.dim
-                    )));
+                let len = untyped.shape()[0];
+                if len != self.dim {
+                    return Err(PyValueError::new_err(format!("q has {len} elements; this index has {}", self.dim)));
                 }
+                let data = materialize_f32_untyped(py, untyped, kind, 1, "q")?;
                 Ok((true, 1, data))
             }
             _ => Err(PyTypeError::new_err(format!(
-                "q must be a 1D or 2D numpy float32 array, got {ndim}D"
+                "q must be a 1D or 2D numpy float32 (or float16/bfloat16) array, got {ndim}D"
             ))),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_impl(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        ids: Option<&Bound<'_, PyAny>>,
+        train_queries: Option<&Bound<'_, PyAny>>,
+        threads: Option<usize>,
+        order: Option<&Bound<'_, PyAny>>,
+        train_questions: Option<&Bound<'_, PyAny>>,
+        max_memory_bytes: Option<usize>,
+    ) -> PyResult<()> {
+        let train_q = match (train_queries, train_questions) {
+            (Some(_), Some(_)) => return Err(PyValueError::new_err("pass train_queries or train_questions, not both")),
+            (Some(q), None) | (None, Some(q)) => Some(q),
+            (None, None) => None,
+        };
+        // Pre-validate C-level array shapes for `x`, `train_queries`, `ids`, and `order` BEFORE materializing any array.
+        let Ok(x_u) = x.cast::<PyUntypedArray>() else {
+            return Err(PyTypeError::new_err("x must be a 2D numpy float32 (or float16/bfloat16) array"));
+        };
+        let _ = classify_untyped_float(x_u, "x")?;
+        if x_u.ndim() != 2 {
+            return Err(PyTypeError::new_err(format!(
+                "x must be a 2D numpy float32 (or float16/bfloat16) array, got {}D",
+                x_u.ndim()
+            )));
+        }
+        let x_shape = x_u.shape();
+        let (n_pre, x_cols_pre) = (x_shape[0], x_shape[1]);
+        self.check_cols(x_cols_pre, "x")?;
+        let tq_floats = match train_q {
+            Some(t) => {
+                let Ok(t_u) = t.cast::<PyUntypedArray>() else {
+                    return Err(PyTypeError::new_err(
+                        "train_queries must be a 2D numpy float32 (or float16/bfloat16) array",
+                    ));
+                };
+                let _ = classify_untyped_float(t_u, "train_queries")?;
+                if t_u.ndim() != 2 {
+                    return Err(PyTypeError::new_err(format!(
+                        "train_queries must be a 2D numpy float32 (or float16/bfloat16) array, got {}D",
+                        t_u.ndim()
+                    )));
+                }
+                let ts = t_u.shape();
+                self.check_cols(ts[1], "train_queries")?;
+                ts[0]
+                    .checked_mul(self.dim)
+                    .ok_or_else(|| PyValueError::new_err("train_queries size overflows"))?
+            }
+            None => 0,
+        };
+        if let Some(a) = ids {
+            precheck_1d_i64_len(a, n_pre, "ids")?;
+        }
+        if let Some(o) = order {
+            precheck_1d_i64_len(o, n_pre, "order")?;
+        }
+        if let Some(budget) = max_memory_bytes {
+            let eff_threads = match threads {
+                Some(t) => {
+                    if t == 0 || t > 1024 {
+                        return Err(PyValueError::new_err("threads must be in 1..=1024"));
+                    }
+                    t
+                }
+                None => rayon::current_num_threads().max(1),
+            };
+            // Guard boundary conversion buffers (`train_queries` even when unused by settings) before materializing.
+            let tq_bytes = tq_floats
+                .checked_mul(4)
+                .ok_or_else(|| PyValueError::new_err("train_queries size overflows"))?;
+            if tq_bytes > budget {
+                return Err(PyValueError::new_err(format!(
+                    "train_queries buffer requires {tq_bytes} bytes, exceeding max_memory_bytes ({budget})"
+                )));
+            }
+            if n_pre > 0 {
+                let (metric, settings) = py.detach(|| {
+                    let g = self.read()?;
+                    Ok::<_, PyErr>((g.metric(), g.settings().clone()))
+                })?;
+                let est = ::vindex::__internal::estimate_build_bytes(
+                    n_pre,
+                    self.dim,
+                    metric,
+                    &settings,
+                    tq_floats,
+                    eff_threads,
+                )
+                .map_err(to_py)?;
+                if est > budget {
+                    return Err(PyValueError::new_err(format!(
+                        "build requires ~{est} bytes, exceeding max_memory_bytes ({budget})"
+                    )));
+                }
+            }
+        }
+        let (n, _x_cols, xv) = extract_f32_2d(py, x, Some(self.dim), false, "x")?;
+        let tq = match train_q {
+            Some(t) => {
+                let (_, _, tv) = extract_f32_2d(py, t, Some(self.dim), false, "train_queries")?;
+                Some(tv)
+            }
+            None => None,
+        };
+        let idv: Vec<u64> = match ids {
+            Some(a) => extract_ids_u64_named(py, a, "ids")?,
+            None => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(n)
+                    .map_err(|_| PyValueError::new_err("ids allocation too large"))?;
+                out.extend(0..n as u64);
+                out
+            }
+        };
+        let ord: Option<Vec<u32>> = match order {
+            Some(o) => {
+                let raw = extract_c_1d::<i64>(py, o, "int64", "order")?;
+                let mut out = Vec::new();
+                out.try_reserve_exact(raw.len())
+                    .map_err(|_| PyValueError::new_err("order allocation too large"))?;
+                for v in raw {
+                    out.push(u32::try_from(v).map_err(|_| PyValueError::new_err("order entries must fit in u32"))?);
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let pool = match threads {
+            Some(t) => Some(self.pool(t)?),
+            None => None,
+        };
+        let opts = ::vindex::BuildOptions { max_memory_bytes };
+        py.detach(|| {
+            let mut g = self.write()?;
+            let inner: &mut ::vindex::Index = &mut g;
+            match pool {
+                Some(p) => p.install(|| inner.build_with_options(&xv, &idv, tq.as_deref(), ord.as_deref(), opts)),
+                None => inner.build_with_options(&xv, &idv, tq.as_deref(), ord.as_deref(), opts),
+            }
+            .map_err(to_py)
+        })
     }
 }
 
@@ -553,10 +916,12 @@ impl PyIndex {
         Ok(PyIndex::wrap(::vindex::Index::new(dim, metric_of(metric)?, s).map_err(to_py)?))
     }
 
-    /// Build from `(n, dim)` float32 vectors `x`. `ids` defaults to `0..n`.
-    /// `train_queries` (alias: `train_questions`) is optional: when provided with `tune="auto"` (default),
-    /// the index self-tunes automatically; when omitted, builds immediately for Day-0 search.
-    #[pyo3(signature = (x, ids=None, train_queries=None, threads=None, order=None, *, train_questions=None))]
+    /// Build from `(n, dim)` `float32` (or `float16`/`bfloat16`, auto-converted to `float32`) vectors `x`.
+    /// `ids` defaults to `0..n`. `train_queries` (alias: `train_questions`) is optional: when provided with
+    /// `tune="auto"` (default), the index self-tunes automatically; when omitted, builds immediately for Day-0 search.
+    /// Pass `max_memory_bytes` to enforce a peak RAM budget on index allocations (checked via C-level shapes before
+    /// materializing inputs; note caller-owned Python arrays remain outside the index).
+    #[pyo3(signature = (x, ids=None, train_queries=None, threads=None, order=None, *, train_questions=None, max_memory_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn build(
         &self,
@@ -567,51 +932,24 @@ impl PyIndex {
         threads: Option<usize>,
         order: Option<&Bound<'_, PyAny>>,
         train_questions: Option<&Bound<'_, PyAny>>,
+        max_memory_bytes: Option<usize>,
     ) -> PyResult<()> {
-        let train_q = match (train_queries, train_questions) {
-            (Some(_), Some(_)) => return Err(PyValueError::new_err("pass train_queries or train_questions, not both")),
-            (Some(q), None) | (None, Some(q)) => Some(q),
-            (None, None) => None,
-        };
-        let (n, x_cols, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
-        self.check_cols(x_cols, "x")?;
-        let tq = match train_q {
-            Some(t) => {
-                let (_, tc, tv) = extract_c_2d::<f32>(py, t, "float32", "train_queries")?;
-                self.check_cols(tc, "train_queries")?;
-                Some(tv)
-            }
-            None => None,
-        };
-        let idv: Vec<u64> = match ids {
-            Some(a) => extract_c_1d::<i64>(py, a, "int64", "ids")?
-                .into_iter()
-                .map(id_of)
-                .collect::<PyResult<_>>()?,
-            None => (0..n as u64).collect(),
-        };
-        let ord: Option<Vec<u32>> = match order {
-            Some(o) => Some(
-                extract_c_1d::<i64>(py, o, "int64", "order")?
-                    .into_iter()
-                    .map(|v| u32::try_from(v).map_err(|_| PyValueError::new_err("order entries must fit in u32")))
-                    .collect::<PyResult<Vec<u32>>>()?,
-            ),
-            None => None,
-        };
-        let pool = match threads {
-            Some(t) => Some(self.pool(t)?),
-            None => None,
-        };
-        py.detach(|| {
-            let mut g = self.write()?;
-            let inner: &mut ::vindex::Index = &mut g;
-            match pool {
-                Some(p) => p.install(|| inner.build_in_order(&xv, &idv, tq.as_deref(), ord.as_deref())),
-                None => inner.build_in_order(&xv, &idv, tq.as_deref(), ord.as_deref()),
-            }
-            .map_err(to_py)
-        })
+        let already_built = py.detach(|| self.read().map(|g| g.slots_used() > 0))?;
+        if already_built {
+            return Err(PyValueError::new_err("this index is already built; make a new one"));
+        }
+        let res = self.build_impl(py, x, ids, train_queries, threads, order, train_questions, max_memory_bytes);
+        if res.is_err() {
+            // Ensure a cancel arriving during Python validation/conversion on a failed attempt cannot poison the next build.
+            self.progress.reset_cancel();
+        }
+        res
+    }
+
+    /// Request cooperative cancellation of an in-flight `build()` on this index.
+    /// Safe to call from another Python thread while `build()` holds the write lock.
+    fn cancel_build(&self) {
+        self.progress.cancel();
     }
 
     /// Search for the `k` closest items. Accepts either a 2D `(nq, dim)` batch or a 1D `(dim,)` single query.
@@ -766,8 +1104,7 @@ impl PyIndex {
         queries: &Bound<'py, PyAny>,
         threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (_, q_cols, qv) = extract_c_2d::<f32>(py, queries, "float32", "queries")?;
-        self.check_cols(q_cols, "queries")?;
+        let (_, _, qv) = extract_f32_2d(py, queries, Some(self.dim), false, "queries")?;
         let pool = match threads {
             Some(t) => Some(self.pool(t)?),
             None => None,
@@ -1009,7 +1346,7 @@ impl PyIndex {
 
     /// Add one item (its id must be new and non-negative).
     fn add(&self, py: Python<'_>, id: i64, x: &Bound<'_, PyAny>) -> PyResult<()> {
-        let v = extract_c_1d::<f32>(py, x, "float32", "x")?;
+        let v = extract_f32_1d(py, x, Some(self.dim), "x")?;
         let id = id_of(id)?;
         py.detach(|| self.write()?.add(id, &v).map_err(to_py))
     }
@@ -1022,7 +1359,7 @@ impl PyIndex {
 
     /// Replace one item's vector (same id).
     fn update(&self, py: Python<'_>, id: i64, x: &Bound<'_, PyAny>) -> PyResult<()> {
-        let v = extract_c_1d::<f32>(py, x, "float32", "x")?;
+        let v = extract_f32_1d(py, x, Some(self.dim), "x")?;
         let id = id_of(id)?;
         py.detach(|| self.write()?.update(id, &v).map_err(to_py))
     }
@@ -1032,12 +1369,9 @@ impl PyIndex {
     #[pyo3(signature = (ids, x, threads=None))]
     fn add_batch(&self, py: Python<'_>, ids: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>, threads: Option<usize>) -> PyResult<()> {
         let id_vec = extract_ids_u64(py, ids)?;
-        let (rows, cols, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        let (rows, _cols, xv) = extract_f32_2d(py, x, Some(self.dim), true, "x")?;
         if rows != id_vec.len() {
             return Err(PyValueError::new_err(format!("ids has {} entries; x has {} rows", id_vec.len(), rows)));
-        }
-        if rows > 0 || cols != 0 {
-            self.check_cols(cols, "x")?;
         }
         let pool = match threads {
             Some(t) => Some(self.pool(t)?),
@@ -1064,12 +1398,9 @@ impl PyIndex {
     #[pyo3(signature = (ids, x, threads=None))]
     fn upsert_batch(&self, py: Python<'_>, ids: &Bound<'_, PyAny>, x: &Bound<'_, PyAny>, threads: Option<usize>) -> PyResult<()> {
         let id_vec = extract_ids_u64(py, ids)?;
-        let (rows, cols, xv) = extract_c_2d::<f32>(py, x, "float32", "x")?;
+        let (rows, _cols, xv) = extract_f32_2d(py, x, Some(self.dim), true, "x")?;
         if rows != id_vec.len() {
             return Err(PyValueError::new_err(format!("ids has {} entries; x has {} rows", id_vec.len(), rows)));
-        }
-        if rows > 0 || cols != 0 {
-            self.check_cols(cols, "x")?;
         }
         let pool = match threads {
             Some(t) => Some(self.pool(t)?),
@@ -1126,8 +1457,7 @@ impl PyIndex {
             (Some(q), None) | (None, Some(q)) => q,
             (None, None) => return Err(PyValueError::new_err("train_queries is required")),
         };
-        let (_, cols, tq) = extract_c_2d::<f32>(py, raw, "float32", "train_queries")?;
-        self.check_cols(cols, "train_queries")?;
+        let (_, _, tq) = extract_f32_2d(py, raw, Some(self.dim), false, "train_queries")?;
         let pool = match threads {
             Some(t) => Some(self.pool(t)?),
             None => None,
@@ -1298,14 +1628,19 @@ impl PyIndex {
     }
 
     /// The most recently spot-checked queries (up to 2,000), one row each, for `adapt_queries()` or rebuilding.
-    fn checked_questions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    fn checked_queries<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let (rows, flat) = py.detach(|| {
             self.read().map(|g| {
-                let c = g.checked_questions();
+                let c = g.checked_queries();
                 (c.len(), c.iter().flat_map(|x| x.q.iter().copied()).collect::<Vec<f32>>())
             })
         })?;
         Ok(Array2::from_shape_vec((rows, self.dim), flat).expect("shape").into_pyarray(py))
+    }
+
+    /// Alias of `checked_queries()` kept for backward compatibility.
+    fn checked_questions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        self.checked_queries(py)
     }
 
     /// Reset usage counters and spot-check tallies (checked queries in the window are kept).

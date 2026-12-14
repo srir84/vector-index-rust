@@ -218,7 +218,7 @@ impl Usage {
 }
 
 /// What `Usage::report` gives.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct UsageReport {
     pub calls: u64,
     pub questions: u64,

@@ -15,7 +15,7 @@ pub const EMPTY_SHARE: f64 = 0.2;
 pub const SUGGEST_TRIAL_MAX: usize = 100_000;
 
 /// One suggestion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Suggestion {
     /// "rebuild" (measured on a trial) or "note".
     pub kind: &'static str,
@@ -214,11 +214,22 @@ impl Index {
             tune::First::Settings(&now)
         };
         // Time trials on the trailing quarter (capped at 1,000) of checked queries, matching build-time tuning.
-        let t = tune::search(&base, first, self.metric, self.dim, &xs, &qs, (checked.len() / 4).min(1000), &Default::default());
+        let t = tune::search(
+            &base,
+            first,
+            self.metric,
+            self.dim,
+            &xs,
+            &qs,
+            (checked.len() / 4).min(1000),
+            &Default::default(),
+            None,
+            None,
+        );
         if let (Some(c), Some(v0)) = (t.chosen, t.trials.first().and_then(|f| f.searches_per_s)) {
             let best = &t.trials[c];
             let v1 = best.searches_per_s.unwrap_or(0.0);
-            if c != 0 && v1 >= WORTH_IT * v0 {
+            if c != 0 && v0.is_finite() && v0 > 0.0 && v1.is_finite() && v1 >= WORTH_IT * v0 {
                 let mut settings = Vec::new();
                 let mut changes = Vec::new();
                 if best.r != self.s.r {

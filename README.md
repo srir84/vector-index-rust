@@ -25,7 +25,7 @@ cargo add vindex
 
 ## Quickstart
 
-**Python** (`float32` vectors only; returned distances are smaller-is-closer: `1 - cos`, `-dot`, or squared L2):
+**Python** (`float32`, plus automatic `float16`/`bfloat16` conversion; returned distances are smaller-is-closer: `1 - cos`, `-dot`, or squared L2):
 ```python
 import numpy as np
 import vindex
@@ -94,7 +94,7 @@ tools/build_py.sh                                            # builds wheel into
 
 ## What it does NOT do (and when to use something else)
 
-- **No filtered/metadata search or distributed sharding:** no `WHERE` predicates, hybrid BM25, or multi-node clustering → use **Qdrant** or **pgvector**.
+- **No metadata/payload store, hybrid BM25, or distributed sharding:** constrained ID-allowlist filtering (`allow=` / `search_filtered()`) is built in, but there are no `WHERE` predicates, payload storage, or multi-node clustering → use **Qdrant** or **pgvector**.
 - **CPU-only, up to 1.5M items:** no GPU acceleration, tested up to 1.45M vectors → for GPU or 10M+ scale, use **Faiss**.
 - **Self-tuned builds take longer:** `tune="auto"` with `train_queries` takes 1.4×–24× as long as the fastest rival (Day-0 `build(X)` and `tune="off"` skip trials) → for pure static HNSW builds without sample queries, consider **USearch** or **hnswlib**.
 - **Memory & read-only SSD mode:** RAM mode takes about `(5·dim + 4·slots)` bytes/item with 8-bit codes (about `4.5·dim + 4·slots` with 4-bit), or 0.92×–2.13× the fastest rival; `Index.load(path, vectors="ssd")` drops the `4·dim` float32 vectors from RAM (at 2–23× lower QPS) and is read-only (refuses `add`, `delete`, `update`, `adapt_queries`, `refresh_query_links`).

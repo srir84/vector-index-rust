@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
+use serde::Serialize;
 
-use crate::build::{back_links, out_links_batch};
+use crate::build::{back_links, out_links_batch_cancellable};
 use crate::effort::{self, KTable, Learned, L1, MAX_CALIBRATED_K};
 use crate::graph::Graph;
 use crate::metric::{dot, normalize, Metric};
@@ -26,13 +27,18 @@ use crate::tune::Tuning;
 use crate::usage::{Usage, UsageReport};
 
 /// An error with a plain message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Error(pub(crate) String);
 
 impl Error {
     /// Human-readable error message.
     pub fn message(&self) -> &str {
         &self.0
+    }
+
+    /// Whether this error resulted from cooperative build cancellation (`Index::cancel_build` / `Progress::cancel`).
+    pub fn is_cancelled(&self) -> bool {
+        self.0 == "build cancelled"
     }
 }
 
@@ -60,7 +66,7 @@ pub(crate) fn check_finite(x: &[f32], what: &str) -> Result<()> {
 }
 
 /// Where links are built: the real numbers, or flipped copies x / |x|^2 (best-score data).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum BuildSpaceKind {
     /// Flipped for best score, the real numbers otherwise.
     Auto,
@@ -69,14 +75,14 @@ pub enum BuildSpaceKind {
 }
 
 /// Whether the build runs trial benchmarks to pick graph degree and slack automatically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Tune {
     Auto,
     Off,
 }
 
 /// A switch that can also decide for itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Switch {
     Auto,
     On,
@@ -88,7 +94,7 @@ pub enum Switch {
 /// would, or `Occlude` (part 5's default, with 8): add a replacement only where the item's own links do not already
 /// reach that way (a build's rule, kept links first). On Landmark at full size, 210,831 changes left a drift of
 /// -1.08 points with `Append`, -4.96 with `Prune` (lists fell to 10 links), and -0.63 with `Occlude` and 8.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Repair {
     Append,
     Prune,
@@ -96,7 +102,7 @@ pub enum Repair {
 }
 
 /// Every setting, with the final design's defaults (DESIGN.md section 1).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Settings {
     pub r: usize,
     pub l_build: usize,
@@ -272,15 +278,23 @@ impl Settings {
     }
 }
 
+/// Options controlling [`Index::build_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BuildOptions {
+    /// Optional upper bound on estimated peak RAM bytes allocated by the index during build
+    /// (including temporary flipped build vectors and tuning trials when enabled).
+    pub max_memory_bytes: Option<usize>,
+}
+
 /// How hard a search looks: a fixed list size, or a target accuracy (learned effort).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub enum Effort {
     List(usize),
     Target(f64),
 }
 
 /// Results of a batch search: k per question (-1 / infinity where fewer were found), and checks per question.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SearchOut {
     pub k: usize,
     pub ids: Vec<i64>,
@@ -306,7 +320,7 @@ impl SearchOut {
 }
 
 /// Strategy chosen by [`Index::search_filtered`] based on filter selectivity and storage mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FilterStrategy {
     /// Exact brute-force scan over every allowed live item (recall = 1.0).
     Exact,
@@ -315,7 +329,7 @@ pub enum FilterStrategy {
 }
 
 /// Results of a constrained ID-allowlist filtered search.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FilteredSearchOut {
     pub out: SearchOut,
     /// Execution strategy selected for this allowlist (`Exact` on small allowlists, `GraphWalk` otherwise).
@@ -351,7 +365,7 @@ impl FilteredSearchOut {
 }
 
 /// Facts about the index, for checking.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Stats {
     pub items: usize,
     pub start: u32,
@@ -370,7 +384,7 @@ pub struct Stats {
 }
 
 /// Summary returned by [`Index::adapt_queries`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AdaptReport {
     /// Measured out-of-distribution ratio (query-to-item median cosine distance over item-to-item median), if tested.
     pub ood_ratio: Option<f32>,
@@ -467,7 +481,7 @@ const _: fn() = || {
 };
 
 /// Bytes kept in memory, by part (DESIGN.md section 10).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Memory {
     pub items: usize,
     pub links: usize,
@@ -476,6 +490,139 @@ pub struct Memory {
     pub total: usize,
     /// Full-vector bytes memory-mapped from SSD when loaded with `vectors="ssd"` (`0` in RAM mode).
     pub full_numbers_on_ssd: usize,
+}
+
+/// Compute the slot capacity allocated during build for `n` items and `spare` fraction.
+pub(crate) fn build_capacity(n: usize, spare: f32) -> Result<usize> {
+    if spare > 0.0 {
+        let scaled = (n as f64) * (1.0 + spare as f64);
+        if !scaled.is_finite() || scaled > (usize::MAX - 16) as f64 {
+            return err("build capacity overflows");
+        }
+        Ok((scaled as usize).saturating_add(16).max(n))
+    } else {
+        Ok(n)
+    }
+}
+
+/// Closed-form phase-by-phase estimate of peak RAM bytes allocated by `Index` during `build`,
+/// including resident structures (`Store`, `Graph`, `ext`, `slot_of`, optional `train_q`, `Graph::extra`,
+/// quantized `Codes`) and peak phase-local temporaries (flipped build copies, linking outputs/backlinks,
+/// per-worker `Visited` arrays, query-link answer/pair buffers, duplicate/reachability repair scratch,
+/// BFS renumbering maps, and effort-calibration buffers).
+pub fn estimate_build_bytes(
+    n: usize,
+    dim: usize,
+    metric: Metric,
+    s: &Settings,
+    train_q_floats: usize,
+    threads: usize,
+) -> Result<usize> {
+    let cap = build_capacity(n, s.spare)?;
+    let slots = s.slots();
+    let workers = threads.max(1);
+    let n_train = if dim > 0 { train_q_floats / dim } else { 0 };
+    let uses_flipped = match s.build_space {
+        BuildSpaceKind::Auto => metric == Metric::Ip,
+        BuildSpaceKind::Same => false,
+        BuildSpaceKind::Flipped => metric != Metric::Cos,
+    };
+
+    let add = |acc: usize, b: usize| -> Result<usize> {
+        acc.checked_add(b).ok_or_else(|| Error("build memory estimate overflows".into()))
+    };
+    let mul = |a: usize, b: usize| -> Result<usize> {
+        a.checked_mul(b).ok_or_else(|| Error("build memory estimate overflows".into()))
+    };
+
+    // Resident base structures (live across all post-allocation build phases).
+    let store_bytes = mul(mul(cap, dim)?, 4)?;
+    let nbrs_bytes = mul(mul(cap, slots)?, 4)?;
+    let graph_meta = mul(cap, 5)?; // deg (4) + alive (1)
+    let ext_bytes = mul(cap, 8)?;
+    // Hashbrown rounds bucket count to power-of-two at 7/8 load factor (16B entry + 1B ctrl); keep >= 24*n to match `memory()`.
+    let hb_buckets = (n.saturating_mul(8) / 7).max(8).checked_next_power_of_two().unwrap_or(usize::MAX);
+    let slot_of_bytes = mul(n, 24)?.max(hb_buckets.saturating_mul(17));
+    let train_q_bytes = if s.question_links != Switch::Off && train_q_floats > 0 {
+        mul(train_q_floats, 4)?
+    } else {
+        0
+    };
+
+    let mut resident_base = 0usize;
+    for part in [store_bytes, nbrs_bytes, graph_meta, ext_bytes, slot_of_bytes, train_q_bytes] {
+        resident_base = add(resident_base, part)?;
+    }
+
+    // Worst-case resident `Graph::extra` when query + popular links may run.
+    let extra_resident = if s.question_links != Switch::Off && s.popular_links != Switch::Off && n_train > 0 && n > 1 {
+        let max_pop_items = n.min(n_train.saturating_mul(POPULAR_TOP));
+        let max_extra_links = mul(max_pop_items, POPULAR_MAX.min(n - 1))?;
+        add(mul(cap, 5)?, mul(max_extra_links, 4)?)?
+    } else {
+        0
+    };
+
+    // Quantized codes (allocated after `flipped` is dropped).
+    let codes_bytes = if s.code_bits != 0 {
+        let rb = Codes::row_bytes_for(dim, s.code_bits);
+        let c_data = mul(cap, rb)?;
+        if metric == Metric::L2 {
+            add(c_data, mul(cap, 8)?)?
+        } else {
+            c_data
+        }
+    } else {
+        0
+    };
+
+    let flipped_bytes = if uses_flipped { store_bytes } else { 0 };
+    let worker_visited = mul(mul(workers, cap)?, 4)?;
+
+    // Phase 1: graph linking (resident_base + flipped + order + batch outs/backlink pairs + worker Visited).
+    let max_batch = ((s.max_batch_frac * n as f32) as usize).max(1);
+    let batch_tmp = mul(mul(max_batch, s.r)?, 12)?;
+    let phase1 = add(add(add(add(resident_base, flipped_bytes)?, mul(n, 4)?)?, batch_tmp)?, worker_visited)?;
+
+    // Phase 2: query-guided + popular links (still holds flipped; allocates answers + pair lists + extra).
+    let phase2 = if s.question_links != Switch::Off && n_train > 0 && n >= 2 {
+        let k_eff = s.q_topk.min(n);
+        // Include per-query Vec<i64> header + Rayon collect/allocator overhead (64 B/query) alongside payload.
+        let per_query = add(mul(k_eff, 8)?, 64)?;
+        let answers_bytes = mul(n_train, per_query)?;
+        let link_pairs = add(mul(mul(n_train, k_eff.saturating_sub(1))?, 16)?, mul(n, 24)?)?;
+        let pop_pairs = if s.popular_links != Switch::Off {
+            let top_eff = POPULAR_TOP.min(k_eff);
+            add(mul(mul(n_train, top_eff.saturating_mul(top_eff.saturating_sub(1)))?, 8)?, cap)?
+        } else {
+            0
+        };
+        let q_tmp = add(add(answers_bytes, link_pairs.max(pop_pairs))?, worker_visited)?;
+        add(add(add(resident_base, flipped_bytes)?, extra_resident)?, q_tmp)?
+    } else {
+        resident_base
+    };
+
+    // Phase 3: duplicate & reachability repair (after flipped is dropped: hashes 16B + class_of 4B + class_reps 4B + BFS 5B).
+    let phase3 = add(add(resident_base, extra_resident)?, mul(n, 29)?)?;
+
+    // Phase 4: codes + BFS renumbering (order 4B + inv 4B + BFS 5B + replacement slot_of 24B).
+    let renum_tmp = if s.renumber { mul(n, 37)? } else { 0 };
+    let codes_train_tmp = if s.code_bits != 0 { add(mul(n, 4)?, mul(dim, 8)?)? } else { 0 };
+    let phase4 = add(add(add(resident_base, extra_resident)?, codes_bytes)?, renum_tmp.max(codes_train_tmp))?;
+
+    // Phase 5: effort calibration (scaled qs copy + per-worker exact distances or L_GRID runs).
+    let phase5 = if s.learned_effort && s.effort_questions > 0 && n_train > 0 {
+        let eq = n_train.min(s.effort_questions);
+        let qs_bytes = mul(mul(eq, dim)?, 4)?;
+        let exact_tmp = add(mul(mul(workers, n)?, 4)?, mul(n, 4)?)?;
+        let runs_tmp = add(mul(eq, 640)?, mul(eq.min(500), 3200)?)?;
+        add(add(add(add(resident_base, extra_resident)?, codes_bytes)?, qs_bytes)?, exact_tmp.max(runs_tmp))?
+    } else {
+        add(add(resident_base, extra_resident)?, codes_bytes)?
+    };
+
+    Ok(phase1.max(phase2).max(phase3).max(phase4).max(phase5))
 }
 
 /// The space links are built in, from the fields that hold it (so the map can be changed at the same time).
@@ -523,7 +670,7 @@ pub(crate) struct Monitor {
 }
 
 /// What the spot checks have found so far.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SpotReport {
     /// One estimate per kind of search (a target or a list size).
     pub estimates: Vec<Estimate>,
@@ -674,6 +821,13 @@ impl Index {
         self.progress.clone()
     }
 
+    /// Request cooperative build cancellation on this index's [`Progress`] handle.
+    /// In Rust, because `build(&mut self, ...)` holds `&mut self`, clone [`Index::progress`] beforehand
+    /// and call `progress.cancel()` from another thread to abort an in-flight build.
+    pub fn cancel_build(&self) {
+        self.progress.cancel();
+    }
+
     /// Build-time tuning report, if `tune == Tune::Auto` ran.
     pub fn tuning(&self) -> Option<&Tuning> {
         self.tuning.as_ref()
@@ -756,12 +910,12 @@ impl Index {
     /// Build from `x` (`n` rows of `dim`) with ids `ids`. `train_q` is optional: when omitted, builds a clean
     /// graph without a calibrated effort table (ready for fixed-`list_size` search or later [`Index::adapt_queries`]).
     pub fn build(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>) -> Result<()> {
-        self.build_inner(x, ids, train_q, None, true)
+        self.build_inner(x, ids, train_q, None, BuildOptions::default(), true, false)
     }
 
     /// Lightweight `k = 10`-only build used inside `tune::search` trial indexes (skips `k = 100` calibration).
     pub(crate) fn build_trial(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>) -> Result<()> {
-        self.build_inner(x, ids, train_q, None, false)
+        self.build_inner(x, ids, train_q, None, BuildOptions::default(), false, true)
     }
 
     /// Build from `x` (`n` rows of `dim`) using sequential ids `0..n`.
@@ -775,20 +929,101 @@ impl Index {
 
     /// `build`, with an explicit insertion order (row indices, start item first).
     pub fn build_in_order(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>, order: Option<&[u32]>) -> Result<()> {
-        self.build_inner(x, ids, train_q, order, true)
+        self.build_inner(x, ids, train_q, order, BuildOptions::default(), true, false)
     }
 
-    fn build_inner(&mut self, x: &[f32], ids: &[u64], train_q: Option<&[f32]>, order: Option<&[u32]>, multi_k: bool) -> Result<()> {
+    /// Build with explicit options (e.g. peak RAM guard [`BuildOptions::max_memory_bytes`]) and optional insertion order.
+    /// On cooperative cancellation ([`Progress::cancel`]) or memory-budget failure, rolls the index back to a clean unbuilt state.
+    pub fn build_with_options(
+        &mut self,
+        x: &[f32],
+        ids: &[u64],
+        train_q: Option<&[f32]>,
+        order: Option<&[u32]>,
+        opts: BuildOptions,
+    ) -> Result<()> {
+        self.build_inner(x, ids, train_q, order, opts, true, false)
+    }
+
+    /// Restore a partially built index back to a clean unbuilt state (zero live items, original settings restored,
+    /// all large allocations released). When `reset_progress` is true (top-level build rollback), also clears
+    /// stale `ProgressNow` and any pending cancel flag for this failed attempt so retries start clean.
+    fn reset_unbuilt(&mut self, orig_settings: Settings, reset_progress: bool) {
+        self.s = orig_settings;
+        self.store = Store::ram(self.dim, 0);
+        self.flipped = None;
+        self.graph = Graph::new(0, self.s.slots());
+        self.ext = Vec::new();
+        self.slot_of = HashMap::new();
+        self.n_used = 0;
+        self.start = 0;
+        self.build_checks = 0;
+        self.change_checks = 0;
+        self.put_calibrated(None);
+        self.train_q = None;
+        self.ood_ratio = None;
+        self.question_link_items = 0;
+        self.codes = None;
+        self.free = Vec::new();
+        self.pending_free = Vec::new();
+        self.changes = 0;
+        self.generation = 0;
+        self.tuning = None;
+        self.build_health = None;
+        *self.item_gap.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if reset_progress {
+            self.progress.reset_now();
+            self.progress.reset_cancel();
+        }
+    }
+
+    fn build_inner(
+        &mut self,
+        x: &[f32],
+        ids: &[u64],
+        train_q: Option<&[f32]>,
+        order: Option<&[u32]>,
+        opts: BuildOptions,
+        multi_k: bool,
+        is_trial: bool,
+    ) -> Result<()> {
+        if self.n_used > 0 {
+            return err("this index is already built; make a new one");
+        }
+        let orig_settings = self.s.clone();
+        let res = self.build_inner_body(x, ids, train_q, order, opts, multi_k);
+        if res.is_err() {
+            // Centralized rollback: ANY failure (cancel, memory guard, bad input, OOM) restores pristine unbuilt state
+            // and (for top-level builds) clears stale progress + cancel state so retries never inherit a prior attempt's flag.
+            self.reset_unbuilt(orig_settings, !is_trial);
+        }
+        res
+    }
+
+    fn build_inner_body(
+        &mut self,
+        x: &[f32],
+        ids: &[u64],
+        train_q: Option<&[f32]>,
+        order: Option<&[u32]>,
+        opts: BuildOptions,
+        multi_k: bool,
+    ) -> Result<()> {
         let d = self.dim;
         if !x.len().is_multiple_of(d) || x.len() / d != ids.len() {
             return err(format!("x has {} numbers, which is not {} rows of {d}", x.len(), ids.len()));
         }
-        if self.n_used > 0 {
-            return err("this index is already built; make a new one");
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
         }
-        check_finite(x, "the items")?;
+        let n = ids.len();
+        if n == 0 {
+            return err("nothing to build");
+        }
+        if n >= (1usize << 31) {
+            return err("index supports at most 2^31 - 1 items");
+        }
         if let Some(tq) = train_q {
-            check_finite(tq, "the training queries")?;
             if tq.len() % d != 0 {
                 return err("training queries are not whole rows");
             }
@@ -796,23 +1031,32 @@ impl Index {
         if self.s.question_links == Switch::On && train_q.is_none_or(|t| t.is_empty()) {
             return err("question_links=\"on\" requires training queries");
         }
-        let n = ids.len();
+        let tq_floats = train_q.map_or(0, |t| t.len());
+        let threads = rayon::current_num_threads().max(1);
+        // Pre-flight peak RAM budget check BEFORE allocating order bitmaps, ID sets, tuning trials, or index buffers.
+        if let Some(budget) = opts.max_memory_bytes {
+            let est = estimate_build_bytes(n, d, self.metric, &self.s, tq_floats, threads)?;
+            if est > budget {
+                return err(format!("build requires ~{est} bytes, exceeding max_memory_bytes ({budget})"));
+            }
+        }
+        check_finite(x, "the items")?;
+        if let Some(tq) = train_q {
+            check_finite(tq, "the training queries")?;
+        }
         if let Some(o) = order {
-            let mut seen = vec![false; n];
+            let mut seen = Vec::new();
+            seen.try_reserve_exact(n).map_err(|_| Error("order validation allocation too large".into()))?;
+            seen.resize(n, false);
             let once = o.len() == n && o.iter().all(|&i| (i as usize) < n && !std::mem::replace(&mut seen[i as usize], true));
             if !once {
                 return err("order must list every row once");
             }
         }
-        if n == 0 {
-            return err("nothing to build");
-        }
-        if n >= (1usize << 31) {
-            return err("index supports at most 2^31 - 1 items");
-        }
         // Validate ids (in 0..=i64::MAX, no duplicates) BEFORE spending time on tuning trials.
         {
-            let mut seen_ids = std::collections::HashSet::with_capacity(n);
+            let mut seen_ids = std::collections::HashSet::new();
+            seen_ids.try_reserve(n).map_err(|_| Error("id validation allocation too large".into()))?;
             for &id in ids {
                 if id == NO_ID || id > i64::MAX as u64 {
                     return err("ids must be in 0..=i64::MAX");
@@ -822,26 +1066,55 @@ impl Index {
                 }
             }
         }
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
         // Auto-tune graph degree, slack, and code width on a sample when enabled and effort learning is on.
         if self.s.tune == Tune::Auto && self.s.learned_effort {
             self.progress.phase("trying settings on a sample".to_string());
             let progress = self.progress.clone();
-            if let Some(t) = train_q.and_then(|tq| crate::tune::pick(&self.s, self.metric, d, x, tq, &progress)) {
+            if let Some(t) = train_q.and_then(|tq| crate::tune::pick(&self.s, self.metric, d, x, tq, &progress, opts.max_memory_bytes)) {
+                if self.progress.is_cancelled() {
+                    return err("build cancelled");
+                }
                 self.s.r = t.chosen_r;
                 self.s.alpha = t.chosen_alpha;
                 self.s.code_bits = t.chosen_code_bits;
                 self.tuning = Some(t);
             }
+            if self.progress.is_cancelled() {
+                return err("build cancelled");
+            }
             self.progress.phase("building".to_string());
+        }
+        if let Some(budget) = opts.max_memory_bytes {
+            let est = estimate_build_bytes(n, d, self.metric, &self.s, tq_floats, threads)?;
+            if est > budget {
+                return err(format!(
+                    "build with active settings (r={}, code_bits={}) requires ~{est} bytes, exceeding max_memory_bytes ({budget})",
+                    self.s.r, self.s.code_bits
+                ));
+            }
+        }
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
         }
         self.progress.step("storing the items", 0);
         // full numbers (cosine data scaled to length 1), ids; spare slots for adds
-        let cap = if self.s.spare > 0.0 { (n as f64 * (1.0 + self.s.spare as f64)) as usize + 16 } else { n };
-        self.store = Store::ram(d, cap);
-        self.ext = vec![NO_ID; cap];
-        self.slot_of = HashMap::with_capacity(n);
+        let cap = build_capacity(n, self.s.spare)?;
+        self.store = Store::try_ram(d, cap).ok_or_else(|| Error("build store allocation too large".into()))?;
+        let mut ext = Vec::new();
+        ext.try_reserve_exact(cap).map_err(|_| Error("build ids allocation too large".into()))?;
+        ext.resize(cap, NO_ID);
+        self.ext = ext;
+        let mut slot_of = HashMap::new();
+        slot_of.try_reserve(n).map_err(|_| Error("build id map allocation too large".into()))?;
+        self.slot_of = slot_of;
         let mut row = vec![0f32; d];
         for i in 0..n {
+            if (i & 0x3FFF) == 0 && self.progress.is_cancelled() {
+                return err("build cancelled");
+            }
             row.copy_from_slice(&x[i * d..(i + 1) * d]);
             if self.metric == Metric::Cos {
                 normalize(&mut row);
@@ -851,19 +1124,30 @@ impl Index {
             self.ext[i] = ids[i];
         }
         self.n_used = n;
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
         // build copies (dropped once build-time linking finishes so steady-state search uses no extra RAM)
         self.flipped = if self.uses_flipped() {
-            let mut b = vec![0f32; cap * d];
+            let flen = cap.checked_mul(d).ok_or_else(|| Error("build flipped size overflows".into()))?;
+            let mut b = Vec::new();
+            b.try_reserve_exact(flen).map_err(|_| Error("build flipped allocation too large".into()))?;
+            b.resize(flen, 0f32);
             for i in 0..n {
+                if (i & 0x3FFF) == 0 && self.progress.is_cancelled() {
+                    return err("build cancelled");
+                }
                 Self::flip_into(self.store.row(i), &mut b[i * d..(i + 1) * d]);
             }
             Some(b)
         } else {
             None
         };
-        self.graph = Graph::new(cap, self.s.slots());
+        self.graph = Graph::try_new(cap, self.s.slots()).ok_or_else(|| Error("build graph allocation too large".into()))?;
         self.progress.step("linking the items", n.saturating_sub(1) as u64);
-        self.link_all(order);
+        if !self.link_all(order) {
+            return err("build cancelled");
+        }
         // Keep post-build tuning's timing tail strictly disjoint from both question_links and effort_q.
         let timing_n = self.tuning.as_ref().map_or(0, |t| t.timing_questions);
         let (build_tq, timing_q): (Option<&[f32]>, Option<&[f32]>) = match train_q {
@@ -875,6 +1159,9 @@ impl Index {
         };
         let mut effort_q = build_tq;
         if let Some(tq) = build_tq.filter(|t| !t.is_empty()) {
+            if self.progress.is_cancelled() {
+                return err("build cancelled");
+            }
             if self.question_links_wanted(tq) {
                 let n_train = tq.len() / d;
                 let links_q = if self.s.effort_apart && n_train >= 2 {
@@ -885,17 +1172,26 @@ impl Index {
                     tq
                 };
                 self.progress.step("linking the sample questions' answers", 0);
-                self.question_links(links_q);
+                self.question_links_inner(links_q, true, opts.max_memory_bytes)?;
             }
         }
         // Release flipped build copies now that linking is complete; mutations reconstruct lazily if needed.
         self.flipped = None;
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
         // Wire exact-duplicate rings, anchor exact-zero Ip rows, and repair any disconnected components
         // before renumbering so every live item is reachable from `start` with zero format change.
         let (class_of, class_reps, unreachable) = self.repair_duplicates_and_reachability();
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
         if self.s.code_bits != 0 {
             self.progress.step("making the small copies", 0);
             self.make_codes();
+        }
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
         }
         let (codec_probes, initial_codec_recall, initial_codec_zero_hits, codec_fallback, codec_repaired) =
             if self.s.tune == Tune::Auto && self.codes.is_some() {
@@ -903,6 +1199,9 @@ impl Index {
             } else {
                 (0, 1.0, 0.0, None, true)
             };
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
         if codec_fallback.is_some() {
             if let Some(t) = &mut self.tuning {
                 t.chosen_code_bits = self.s.code_bits;
@@ -923,24 +1222,42 @@ impl Index {
         if self.s.learned_effort && self.s.effort_questions > 0 {
             if let Some(eq) = effort_q.filter(|q| !q.is_empty()) {
                 self.progress.step("learning the effort table", 0);
+                let cancel = Some(self.progress.as_ref());
                 if multi_k {
-                    let (qs, d1, d10, d100) = self.scaled_with_thresholds(eq);
-                    if timing_q.is_some() {
+                    let Some((qs, d1, d10, d100)) = self.scaled_with_thresholds_cancellable(eq, cancel) else {
+                        return err("build cancelled");
+                    };
+                    let learned = if timing_q.is_some() {
                         // Fast k=10 table during post-build tuning; extra k∈{1,100} tables attached once tuning picks winners.
-                        self.set_learned(Some(self.learn_from(&qs, &d10)));
+                        self.learn_from(&qs, &d10, cancel)
                     } else {
-                        self.set_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
-                    }
+                        self.learn_from_multi(&qs, &d1, &d10, &d100, cancel)
+                    };
+                    let Some(learned) = learned else {
+                        return err("build cancelled");
+                    };
+                    self.set_learned(Some(learned));
                     effort_truth = Some((qs, d1, d10, d100));
                 } else {
-                    let (qs, d10) = self.scaled_with_tenth(eq);
-                    self.set_learned(Some(self.learn_from(&qs, &d10)));
+                    let Some((qs, d10)) = self.scaled_with_tenth_cancellable(eq, cancel) else {
+                        return err("build cancelled");
+                    };
+                    let Some(learned) = self.learn_from(&qs, &d10, cancel) else {
+                        return err("build cancelled");
+                    };
+                    self.set_learned(Some(learned));
                 }
             }
+        }
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
         }
         if self.s.renumber {
             self.progress.step("renumbering", 0);
             self.renumber();
+        }
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
         }
         // Post-build full-size tuning (popular links, copy size, rerank) using a single shared ground-truth scan.
         if let (Some((qs, d1, d10, d100)), Some(timing)) = (effort_truth, timing_q) {
@@ -948,51 +1265,84 @@ impl Index {
             if self.metric == Metric::Cos {
                 scaled.chunks_mut(d).for_each(normalize);
             }
-            let timing_tenth = self.tenth_distances(&scaled);
+            let Some(timing_tenth) = self.tenth_distances_cancellable(&scaled, Some(self.progress.as_ref())) else {
+                return err("build cancelled");
+            };
             if self.graph.has_extra() && self.s.popular_links == Switch::Auto {
                 self.progress.step("timing extra links for popular items", 0);
                 self.choose_popular_links(&qs, &d10, timing, &timing_tenth);
+                if self.progress.is_cancelled() {
+                    return err("build cancelled");
+                }
             }
             if codec_fallback.is_none() && self.s.code_bits == 8 && self.s.question_bits == 16 {
                 self.progress.step("timing 8-bit against 4-bit copies", 0);
-                self.choose_copy_size(&qs, &d10, timing, &timing_tenth);
+                self.choose_copy_size(&qs, &d10, timing, &timing_tenth, opts.max_memory_bytes);
+                if self.progress.is_cancelled() {
+                    return err("build cancelled");
+                }
             }
             if codec_fallback.is_none() && self.codes.is_some() {
                 self.progress.step("timing the re-check count", 0);
                 self.choose_rerank(&qs, &d10, timing, &timing_tenth);
+                if self.progress.is_cancelled() {
+                    return err("build cancelled");
+                }
             }
             // Attach k∈{1,100} tables onto the winning k=10 table (avoids re-running k=10 calibration).
             if let Some(c) = self.calibrated() {
                 self.progress.step("calibrating k-aware effort tables", 0);
-                let upgraded = self.attach_extra_k_tables(c.table.clone(), &qs, &d1, &d100);
+                let Some(upgraded) = self.attach_extra_k_tables(c.table.clone(), &qs, &d1, &d100, Some(self.progress.as_ref())) else {
+                    return err("build cancelled");
+                };
                 self.set_learned(Some(upgraded));
+            }
+        }
+        // Final cancellation and resident-memory budget guard before publishing a completed build.
+        if self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
+        if let Some(budget) = opts.max_memory_bytes {
+            let total = self.memory().total;
+            if total > budget {
+                return err(format!("built index uses {total} bytes, exceeding max_memory_bytes ({budget})"));
             }
         }
         Ok(())
     }
 
-    /// The first `effort_questions` rows, scaled as searches scale them, with their true 10th distances.
-    fn scaled_with_tenth(&self, train_q: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    /// The first `effort_questions` rows, scaled as searches scale them, with their true 10th distances (cancellable).
+    fn scaled_with_tenth_cancellable(&self, train_q: &[f32], cancel: Option<&Progress>) -> Option<(Vec<f32>, Vec<f32>)> {
         let d = self.dim;
         let nq = (train_q.len() / d).min(self.s.effort_questions);
         let mut qs = train_q[..nq * d].to_vec();
         if self.metric == Metric::Cos {
             qs.chunks_mut(d).for_each(normalize);
         }
-        let tenth = self.tenth_distances(&qs);
-        (qs, tenth)
+        let tenth = self.tenth_distances_cancellable(&qs, cancel)?;
+        Some((qs, tenth))
+    }
+
+    /// The first `effort_questions` rows, scaled as searches scale them, with their true 1st, 10th, and 100th distances (cancellable).
+    #[allow(clippy::type_complexity)]
+    fn scaled_with_thresholds_cancellable(
+        &self,
+        train_q: &[f32],
+        cancel: Option<&Progress>,
+    ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let d = self.dim;
+        let nq = (train_q.len() / d).min(self.s.effort_questions);
+        let mut qs = train_q[..nq * d].to_vec();
+        if self.metric == Metric::Cos {
+            qs.chunks_mut(d).for_each(normalize);
+        }
+        let (d1, d10, d100) = self.topk_thresholds_cancellable(&qs, cancel)?;
+        Some((qs, d1, d10, d100))
     }
 
     /// The first `effort_questions` rows, scaled as searches scale them, with their true 1st, 10th, and 100th distances.
     fn scaled_with_thresholds(&self, train_q: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
-        let d = self.dim;
-        let nq = (train_q.len() / d).min(self.s.effort_questions);
-        let mut qs = train_q[..nq * d].to_vec();
-        if self.metric == Metric::Cos {
-            qs.chunks_mut(d).for_each(normalize);
-        }
-        let (d1, d10, d100) = self.topk_thresholds(&qs);
-        (qs, d1, d10, d100)
+        self.scaled_with_thresholds_cancellable(train_q, None).expect("uncancellable scan")
     }
 
     /// Popular items' extra links, kept or dropped on the real index (DESIGN.md section 22): timed at the tuning
@@ -1001,22 +1351,33 @@ impl Index {
     /// question links (after changes) make them again only if they were kept.
     fn choose_popular_links(&mut self, qs: &[f32], tenth: &[f32], timing_q: &[f32], timing_tenth: &[f32]) {
         let target = self.s.tune_target;
-        let p_on = crate::tune::plan(self, timing_q, timing_tenth, target);
+        let cancel = Some(self.progress.clone());
+        let p_on = crate::tune::plan(self, timing_q, timing_tenth, target, cancel.as_deref());
         let on_table = self.calibrated();
         let mut ex = self.graph.extra.take();
-        self.set_learned(Some(self.learn_from(qs, tenth)));
+        let Some(off_learned) = self.learn_from(qs, tenth, cancel.as_deref()) else {
+            self.graph.extra = ex;
+            self.put_calibrated(on_table);
+            return;
+        };
+        self.set_learned(Some(off_learned));
         let off_table = self.calibrated();
-        let p_off = crate::tune::plan(self, timing_q, timing_tenth, target);
+        let p_off = crate::tune::plan(self, timing_q, timing_tenth, target, cancel.as_deref());
         let (mut t_on, mut t_off) = (f64::INFINITY, f64::INFINITY);
         for rounds in [crate::tune::ROUNDS, crate::tune::MORE_ROUNDS] {
             for _ in 0..rounds {
+                if self.progress.is_cancelled() {
+                    std::mem::swap(&mut self.graph.extra, &mut ex);
+                    self.put_calibrated(on_table);
+                    return;
+                }
                 if let Some(p) = p_off {
-                    t_off = t_off.min(crate::tune::time_plan(self, timing_q, &p));
+                    t_off = t_off.min(crate::tune::time_plan(self, timing_q, &p, cancel.as_deref()));
                 }
                 if let Some(p) = p_on {
                     std::mem::swap(&mut self.graph.extra, &mut ex);
                     self.put_calibrated(on_table.clone());
-                    t_on = t_on.min(crate::tune::time_plan(self, timing_q, &p));
+                    t_on = t_on.min(crate::tune::time_plan(self, timing_q, &p, cancel.as_deref()));
                     std::mem::swap(&mut self.graph.extra, &mut ex);
                     self.put_calibrated(off_table.clone());
                 }
@@ -1053,15 +1414,39 @@ impl Index {
     /// copies, then with 4-bit copies (the effort table learned again for them, from the same questions), taking
     /// turns (longer when close, part 5); keep the 4-bit copies only when more than 5% faster. A trial small enough to sit in the chip's caches
     /// cannot see what smaller copies save in memory reads.
-    fn choose_copy_size(&mut self, qs: &[f32], tenth: &[f32], timing_q: &[f32], timing_tenth: &[f32]) {
+    fn choose_copy_size(
+        &mut self,
+        qs: &[f32],
+        tenth: &[f32],
+        timing_q: &[f32],
+        timing_tenth: &[f32],
+        max_memory_bytes: Option<usize>,
+    ) {
         let d = self.dim;
         let target = self.s.tune_target;
-        let Some(p8) = crate::tune::plan(self, timing_q, timing_tenth, target) else { return };
+        if let Some(budget) = max_memory_bytes {
+            // Holding both 8-bit and temporary 4-bit codes simultaneously requires extra `cap * rb4` (+ norm2 on L2).
+            let cap = self.graph.capacity();
+            let extra4 = cap
+                .saturating_mul(Codes::row_bytes_for(d, 4))
+                .saturating_add(if self.metric == Metric::L2 { cap.saturating_mul(8) } else { 0 });
+            if self.memory().total.saturating_add(extra4) > budget {
+                return;
+            }
+        }
+        let cancel = Some(self.progress.clone());
+        let Some(p8) = crate::tune::plan(self, timing_q, timing_tenth, target, cancel.as_deref()) else { return };
         let mut other = (self.codes.take(), self.calibrated());
         self.s.code_bits = 4;
         self.make_codes();
-        self.set_learned(Some(self.learn_from(qs, tenth)));
-        let p4 = crate::tune::plan(self, timing_q, timing_tenth, target);
+        let Some(l4) = self.learn_from(qs, tenth, cancel.as_deref()) else {
+            self.codes = other.0;
+            self.put_calibrated(other.1);
+            self.s.code_bits = 8;
+            return;
+        };
+        self.set_learned(Some(l4));
+        let p4 = crate::tune::plan(self, timing_q, timing_tenth, target, cancel.as_deref());
         let swap = |idx: &mut Index, other: &mut (Option<Codes>, Option<Arc<Calibrated>>)| {
             std::mem::swap(&mut idx.codes, &mut other.0);
             let e = idx.calibrated();
@@ -1072,9 +1457,14 @@ impl Index {
         if let Some(p4) = p4 {
             for rounds in [crate::tune::ROUNDS, crate::tune::MORE_ROUNDS] {
                 for _ in 0..rounds {
-                    t4 = t4.min(crate::tune::time_plan(self, timing_q, &p4));
+                    if self.progress.is_cancelled() {
+                        swap(self, &mut other);
+                        self.s.code_bits = 8;
+                        return;
+                    }
+                    t4 = t4.min(crate::tune::time_plan(self, timing_q, &p4, cancel.as_deref()));
                     swap(self, &mut other);
-                    t8 = t8.min(crate::tune::time_plan(self, timing_q, &p8));
+                    t8 = t8.min(crate::tune::time_plan(self, timing_q, &p8, cancel.as_deref()));
                     swap(self, &mut other);
                 }
                 if !crate::tune::close(t8 / (crate::tune::CLEAR_WIN * t4)) {
@@ -1121,17 +1511,28 @@ impl Index {
         }
         counts.sort_by_key(|&c| (c.abs_diff(start), std::cmp::Reverse(c))); // plainest first: the count in use
         // each count with its table and where it reaches the target; the count in use keeps its own table
+        let cancel = Some(self.progress.clone());
         let start_table = self.calibrated();
         let mut cands: Vec<(usize, Option<Arc<Calibrated>>, Option<crate::tune::Plan>)> = Vec::new();
         for &c in &counts {
+            if self.progress.is_cancelled() {
+                self.s.rerank = start;
+                self.put_calibrated(start_table);
+                return;
+            }
             self.s.rerank = c;
             let table = if c == start {
                 start_table.clone()
             } else {
-                Some(Arc::new(Calibrated { table: self.learn_from(qs, tenth), epoch: 0, generation: self.generation }))
+                let Some(learned) = self.learn_from(qs, tenth, cancel.as_deref()) else {
+                    self.s.rerank = start;
+                    self.put_calibrated(start_table);
+                    return;
+                };
+                Some(Arc::new(Calibrated { table: learned, epoch: 0, generation: self.generation }))
             };
             self.put_calibrated(table.clone());
-            let p = crate::tune::plan(self, timing_q, timing_tenth, target);
+            let p = crate::tune::plan(self, timing_q, timing_tenth, target, cancel.as_deref());
             cands.push((c, table, p));
         }
         let mut best = vec![f64::INFINITY; cands.len()];
@@ -1139,11 +1540,16 @@ impl Index {
         for rounds in [crate::tune::ROUNDS, crate::tune::MORE_ROUNDS] {
             for _ in 0..rounds {
                 for &i in &who {
+                    if self.progress.is_cancelled() {
+                        self.s.rerank = start;
+                        self.put_calibrated(start_table);
+                        return;
+                    }
                     let (c, table, p) = &cands[i];
                     if let Some(p) = p {
                         self.s.rerank = *c;
                         self.put_calibrated(table.clone());
-                        best[i] = best[i].min(crate::tune::time_plan(self, timing_q, p));
+                        best[i] = best[i].min(crate::tune::time_plan(self, timing_q, p, cancel.as_deref()));
                     }
                 }
             }
@@ -1204,15 +1610,20 @@ impl Index {
     /// Question links from these training questions, made `q_rounds` times; the questions are kept for the
     /// refresh after changes.
     fn question_links(&mut self, train_q: &[f32]) {
+        let _ = self.question_links_inner(train_q, false, None);
+    }
+
+    fn question_links_inner(&mut self, train_q: &[f32], cancellable: bool, max_memory_bytes: Option<usize>) -> Result<()> {
         let mut tq = train_q.to_vec();
         if self.metric == Metric::Cos {
             tq.chunks_mut(self.dim).for_each(normalize);
         }
         self.train_q = Some(tq);
         for _ in 0..self.s.q_rounds {
-            let checks = self.question_links_round();
+            let checks = self.question_links_round_inner(cancellable, max_memory_bytes)?;
             self.build_checks += checks;
         }
+        Ok(())
     }
 
     /// Adapt an already-built index to real query traffic without rebuilding the base graph:
@@ -1258,7 +1669,7 @@ impl Index {
             let (qs, d1, d10, d100) = self.scaled_with_thresholds(effort_q);
             effort_used = d10.len();
             if effort_used > 0 {
-                self.publish_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
+                self.publish_learned(self.learn_from_multi(&qs, &d1, &d10, &d100, None));
             }
         }
         Ok(AdaptReport {
@@ -1287,19 +1698,42 @@ impl Index {
     /// One round of question links with the remembered training questions: find each one's top answers with
     /// the current search, then link them. Returns the checks made.
     pub(crate) fn question_links_round(&mut self) -> u64 {
-        let Some(tq) = self.train_q.as_ref() else { return 0 };
-        let (d, k) = (self.dim, self.s.q_topk);
+        self.question_links_round_inner(false, None).unwrap_or(0)
+    }
+
+    fn question_links_round_inner(&mut self, cancellable: bool, max_memory_bytes: Option<usize>) -> Result<u64> {
+        let Some(tq) = self.train_q.as_ref() else { return Ok(0) };
+        if cancellable && self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
+        let d = self.dim;
+        let k = self.s.q_topk.min(self.slot_of.len());
+        // Query links pair distinct top answers (`row.len() >= 2`) and popular links pair distinct co-hits (`b != a`);
+        // with fewer than 2 live items neither can create any link.
+        if k < 2 {
+            return Ok(0);
+        }
         let plan_l = self.s.l_build.max(k);
-        let runs: Vec<(Vec<i64>, u64)> = tq
+        let checks_sum = std::sync::atomic::AtomicU64::new(0);
+        let answers: Option<Vec<Vec<i64>>> = tq
             .par_chunks(d)
             .map_init(Scratch::default, |s, q| {
+                if cancellable && self.progress.is_cancelled() {
+                    return None;
+                }
                 let (mut ids, mut ds) = (vec![-1i64; k], vec![f32::INFINITY; k]);
                 let one = self.search_one_rr(q, k, QLINK_RERANK, &Plan::Fixed(plan_l), s, &mut ids, &mut ds);
-                (ids, one.checks)
+                checks_sum.fetch_add(one.checks, Ordering::Relaxed);
+                Some(ids)
             })
             .collect();
-        let checks = runs.iter().map(|r| r.1).sum();
-        let answers: Vec<Vec<i64>> = runs.into_iter().map(|r| r.0).collect();
+        let Some(answers) = answers else {
+            return err("build cancelled");
+        };
+        if cancellable && self.progress.is_cancelled() {
+            return err("build cancelled");
+        }
+        let checks = checks_sum.load(Ordering::Relaxed);
         self.ensure_flipped();
         let sp = space_of(&self.flipped, &self.store, self.dim, self.metric);
         self.question_link_items = qlinks::link_answers(&mut self.graph, &sp, &answers, self.s.r, self.s.alpha, self.s.q_links_max);
@@ -1307,14 +1741,27 @@ impl Index {
         if self.s.popular_links != Switch::Off {
             let share = if self.s.popular_links == Switch::On { f64::INFINITY } else { POPULAR_SHARE };
             match qlinks::popular_links(&self.graph, &answers, self.slot_of.len(), POPULAR_TOP, POPULAR_MAX, share) {
-                Some(lists) => self.graph.set_extra(&lists),
+                Some(lists) => {
+                    if let Some(budget) = max_memory_bytes {
+                        let new_flat: usize = lists.iter().map(|(_, l)| l.len()).sum();
+                        let new_extra = self.graph.capacity().saturating_mul(5).saturating_add(new_flat.saturating_mul(4));
+                        let base_without_extra = self.memory().total.saturating_sub(self.graph.extra_bytes());
+                        let next_total = base_without_extra.saturating_add(new_extra);
+                        if next_total > budget {
+                            return err(format!(
+                                "popular links require {next_total} bytes, exceeding max_memory_bytes ({budget})"
+                            ));
+                        }
+                    }
+                    self.graph.set_extra(&lists);
+                }
                 None => self.graph.clear_extra(),
             }
         }
         // Preserve directed reachability after query-link pruning (e.g. duplicate-heavy graphs).
         let remaining = self.repair_reachability_only();
         self.record_reachability_health(remaining);
-        checks
+        Ok(checks)
     }
 
     /// The 1-byte copies of every item (DESIGN.md section 3); their scale comes from the items in the index now.
@@ -1350,15 +1797,25 @@ impl Index {
     /// True 1st, 10th, and 100th distances among the alive items for each already-scaled question,
     /// computed in one shared pass over the items.
     pub(crate) fn topk_thresholds(&self, qs: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        self.topk_thresholds_cancellable(qs, None).expect("uncancellable scan")
+    }
+
+    fn topk_thresholds_cancellable(&self, qs: &[f32], cancel: Option<&Progress>) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let d = self.dim;
         let nq = qs.len() / d;
         let alive: Vec<u32> = (0..self.n_used as u32).filter(|&u| self.graph.is_alive(u as usize)).collect();
         if alive.is_empty() {
-            return (vec![f32::INFINITY; nq], vec![f32::INFINITY; nq], vec![f32::INFINITY; nq]);
+            return Some((vec![f32::INFINITY; nq], vec![f32::INFINITY; nq], vec![f32::INFINITY; nq]));
         }
-        let rows: Vec<(f32, f32, f32)> = qs
+        let rows: Option<Vec<(f32, f32, f32)>> = qs
             .par_chunks(d)
             .map_init(Vec::<f32>::new, |all, q| {
+                if cancel.is_some_and(Progress::is_cancelled) {
+                    return None;
+                }
                 all.clear();
                 all.extend(alive.iter().map(|&u| self.metric.distance(q, self.store.row(u as usize))));
                 let len = all.len();
@@ -1367,31 +1824,42 @@ impl Index {
                 let k10 = 9.min(len - 1);
                 let d10 = *all[..=k100].select_nth_unstable_by(k10, |a, b| a.total_cmp(b)).1;
                 let d1 = all[..=k10].iter().copied().min_by(|a, b| a.total_cmp(b)).unwrap_or(d10);
-                (d1, d10, d100)
+                Some((d1, d10, d100))
             })
             .collect();
+        let rows = rows?;
         let (mut d1, mut d10, mut d100) = (Vec::with_capacity(nq), Vec::with_capacity(nq), Vec::with_capacity(nq));
         for (a, b, c) in rows {
             d1.push(a);
             d10.push(b);
             d100.push(c);
         }
-        (d1, d10, d100)
+        Some((d1, d10, d100))
     }
 
     /// The training questions' true 10th distance among the alive items, found by checking every item.
     pub(crate) fn tenth_distances(&self, qs: &[f32]) -> Vec<f32> {
+        self.tenth_distances_cancellable(qs, None).expect("uncancellable scan")
+    }
+
+    fn tenth_distances_cancellable(&self, qs: &[f32], cancel: Option<&Progress>) -> Option<Vec<f32>> {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let d = self.dim;
         let alive: Vec<u32> = (0..self.n_used as u32).filter(|&u| self.graph.is_alive(u as usize)).collect();
         if alive.is_empty() {
-            return vec![f32::INFINITY; qs.len() / d];
+            return Some(vec![f32::INFINITY; qs.len() / d]);
         }
         qs.par_chunks(d)
             .map_init(Vec::<f32>::new, |all, q| {
+                if cancel.is_some_and(Progress::is_cancelled) {
+                    return None;
+                }
                 all.clear();
                 all.extend(alive.iter().map(|&u| self.metric.distance(q, self.store.row(u as usize))));
                 let k = 9.min(all.len().saturating_sub(1));
-                *all.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+                Some(*all.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1)
             })
             .collect()
     }
@@ -1430,7 +1898,7 @@ impl Index {
             qs.chunks_mut(d).for_each(normalize);
         }
         let (d1, d10, d100) = self.topk_thresholds(&qs);
-        self.publish_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
+        self.publish_learned(self.learn_from_multi(&qs, &d1, &d10, &d100, None));
         Ok(())
     }
 
@@ -1448,7 +1916,7 @@ impl Index {
         }
         let qs: Vec<f32> = checked.iter().flat_map(|c| c.q.iter().copied()).collect();
         let (d1, d10, d100) = self.topk_thresholds(&qs);
-        self.publish_learned(Some(self.learn_from_multi(&qs, &d1, &d10, &d100)));
+        self.publish_learned(self.learn_from_multi(&qs, &d1, &d10, &d100, None));
         Some(checked.len())
     }
 
@@ -1471,7 +1939,10 @@ impl Index {
     }
 
     /// Fast `k = 10` table from already-scaled questions and their true 10th distances (used inside build-time tuning trials).
-    fn learn_from(&self, qs: &[f32], tenth: &[f32]) -> Learned {
+    fn learn_from(&self, qs: &[f32], tenth: &[f32], cancel: Option<&Progress>) -> Option<Learned> {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let nq = tenth.len();
         let n_live = self.slot_of.len();
         // first stage alone: each question's hardness z
@@ -1482,6 +1953,9 @@ impl Index {
         let bins: Vec<usize> = z.iter().map(|&v| effort::bin_of(&cuts, v)).collect();
         let (mut levels, mut correct, mut checks) = (Vec::new(), Vec::new(), Vec::new());
         for &l in effort::L_GRID.iter() {
+            if cancel.is_some_and(Progress::is_cancelled) {
+                return None;
+            }
             let runs = self.run_learned(qs, &[], &[l]);
             let c: Vec<u32> = runs
                 .iter()
@@ -1496,11 +1970,22 @@ impl Index {
                 break;
             }
         }
-        Learned::from_runs(cuts, &bins, levels, &correct, &checks)
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
+        Some(Learned::from_runs(cuts, &bins, levels, &correct, &checks))
     }
 
     /// Calibrate a `KTable` for a specific anchor `k` (e.g. `k = 1` when `rerank < 10`, or `k = 100` on `<= 500` queries).
-    fn learn_k_table(&self, qs: &[f32], bins: &[usize], thresh: &[f32], k_eff: usize, plateau_stop: bool) -> KTable {
+    fn learn_k_table(
+        &self,
+        qs: &[f32],
+        bins: &[usize],
+        thresh: &[f32],
+        k_eff: usize,
+        plateau_stop: bool,
+        cancel: Option<&Progress>,
+    ) -> Option<KTable> {
         let nq = thresh.len();
         let n_live = self.slot_of.len();
         let start_l = k_eff.max(L1);
@@ -1512,6 +1997,9 @@ impl Index {
         let mut prev_mean = -1.0f64;
         let mut prev_eff_rr = 0usize;
         for l in grid {
+            if cancel.is_some_and(Progress::is_cancelled) {
+                return None;
+            }
             let runs = self.run_learned_k(qs, k_eff, &[], &[l]);
             let corr: Vec<u32> = if k_eff == 1 {
                 runs.iter()
@@ -1537,34 +2025,57 @@ impl Index {
             prev_mean = mean;
             prev_eff_rr = eff_rr;
         }
-        KTable::from_runs(k_eff, bins, levels, &corr_all, &chk_all)
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
+        Some(KTable::from_runs(k_eff, bins, levels, &corr_all, &chk_all))
     }
 
     /// Attach `k = 1` and `k = 100` calibration grids onto an existing `k = 10` `Learned` table without re-running `k = 10`.
-    fn attach_extra_k_tables(&self, mut base: Learned, qs: &[f32], d1: &[f32], d100: &[f32]) -> Learned {
+    fn attach_extra_k_tables(
+        &self,
+        mut base: Learned,
+        qs: &[f32],
+        d1: &[f32],
+        d100: &[f32],
+        cancel: Option<&Progress>,
+    ) -> Option<Learned> {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let d = self.dim;
         let nq = d1.len();
         let n_live = self.slot_of.len();
         if nq == 0 || n_live == 0 {
-            return base;
+            return Some(base);
         }
         let z: Vec<f32> = self.run_learned(qs, &[], &[L1]).into_iter().map(|r| r.2).collect();
         let bins: Vec<usize> = z.iter().map(|&v| effort::bin_of(&base.cuts, v)).collect();
         if base.k1.is_none() {
-            base.k1 = Some(self.learn_k_table(qs, &bins, d1, 1, false));
+            base.k1 = Some(self.learn_k_table(qs, &bins, d1, 1, false, cancel)?);
         }
         if base.k100.is_none() && n_live > 10 {
             let k_eff = MAX_CALIBRATED_K.min(n_live);
             // 500 queries * 100 hits = 50k hits (2.5x the sample size of 2k * 10) at 4x lower build cost.
             let nq100 = nq.min(500);
-            base.k100 = Some(self.learn_k_table(&qs[..nq100 * d], &bins[..nq100], &d100[..nq100], k_eff, true));
+            base.k100 = Some(self.learn_k_table(&qs[..nq100 * d], &bins[..nq100], &d100[..nq100], k_eff, true, cancel)?);
         }
-        base
+        Some(base)
     }
 
     /// Full multi-`k` (`k ∈ {1, 10, 100}`) effort table from already-scaled questions and their true
     /// `(d1, d10, d100)` thresholds. Reuses `k = 10` runs for `k = 1` whenever rerank pools match (`rerank >= 10` or exact walk).
-    fn learn_from_multi(&self, qs: &[f32], d1: &[f32], d10: &[f32], d100: &[f32]) -> Learned {
+    fn learn_from_multi(
+        &self,
+        qs: &[f32],
+        d1: &[f32],
+        d10: &[f32],
+        d100: &[f32],
+        cancel: Option<&Progress>,
+    ) -> Option<Learned> {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let d = self.dim;
         let nq = d10.len();
         let n_live = self.slot_of.len();
@@ -1576,6 +2087,9 @@ impl Index {
         let share_k1 = self.k1_shares_k10_runs();
         let (mut levels, mut corr10, mut corr1, mut checks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for &l in effort::L_GRID.iter() {
+            if cancel.is_some_and(Progress::is_cancelled) {
+                return None;
+            }
             let runs = self.run_learned(qs, &[], &[l]);
             let c10: Vec<u32> = runs
                 .iter()
@@ -1603,18 +2117,21 @@ impl Index {
                 break;
             }
         }
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let mut learned = Learned::from_runs(cuts, &bins, levels.clone(), &corr10, &checks);
         learned.k1 = Some(if share_k1 {
             KTable::from_runs(1, &bins, levels, &corr1, &checks)
         } else {
-            self.learn_k_table(qs, &bins, d1, 1, false)
+            self.learn_k_table(qs, &bins, d1, 1, false, cancel)?
         });
         if n_live > 10 {
             let k_eff = MAX_CALIBRATED_K.min(n_live);
             let nq100 = nq.min(500);
-            learned.k100 = Some(self.learn_k_table(&qs[..nq100 * d], &bins[..nq100], &d100[..nq100], k_eff, true));
+            learned.k100 = Some(self.learn_k_table(&qs[..nq100 * d], &bins[..nq100], &d100[..nq100], k_eff, true, cancel)?);
         }
-        learned
+        Some(learned)
     }
 
     /// Run learned-effort searches at `k = 10` for already-scaled questions; per question: (found distances, checks, z).
@@ -1781,8 +2298,8 @@ impl Index {
         dk
     }
 
-    /// The map: start item, shuffled order, growing batches (DESIGN.md section 7).
-    fn link_all(&mut self, given: Option<&[u32]>) {
+    /// The map: start item, shuffled order, growing batches (DESIGN.md section 7). Returns `false` if cancelled.
+    fn link_all(&mut self, given: Option<&[u32]>) -> bool {
         let n = self.n_used;
         let d = self.dim;
         let sp = self.build_space();
@@ -1829,6 +2346,9 @@ impl Index {
                 start = Some(i as u32);
             }
         }
+        if self.progress.is_cancelled() {
+            return false;
+        }
         let mut start = start.unwrap_or(0);
         let order: Vec<u32> = match given {
             Some(o) => {
@@ -1847,6 +2367,7 @@ impl Index {
         let mut graph = std::mem::replace(&mut self.graph, Graph::new(0, 1));
         graph.alive[start as usize] = 1;
         let mut checks = 0u64;
+        let mut completed = true;
         {
             let sp = match &flipped {
                 Some(b) => BuildSpace { data: b, dim: d, metric: Metric::L2 },
@@ -1854,12 +2375,23 @@ impl Index {
             };
             let (mut pos, mut bsz) = (0usize, 1usize);
             while pos < order.len() {
+                if self.progress.is_cancelled() {
+                    completed = false;
+                    break;
+                }
                 let batch = &order[pos..(pos + bsz).min(order.len())];
-                let (outs, c) = out_links_batch(&graph, &sp, start, batch, l, r, alpha);
+                let Some((outs, c)) = out_links_batch_cancellable(&graph, &sp, start, batch, l, r, alpha, &self.progress) else {
+                    completed = false;
+                    break;
+                };
                 checks += c;
                 for (&u, out) in batch.iter().zip(&outs) {
                     graph.set_links(u as usize, out);
                     graph.alive[u as usize] = 1;
+                }
+                if self.progress.is_cancelled() {
+                    completed = false;
+                    break;
                 }
                 back_links(&mut graph, &sp, batch, r, alpha);
                 self.progress.advance(batch.len() as u64);
@@ -1871,6 +2403,7 @@ impl Index {
         self.flipped = flipped;
         self.start = start;
         self.build_checks += checks;
+        completed
     }
 
     /// Group exact bit-identical rows (canonicalizing `-0.0` to `+0.0`) using a per-build randomized SipHash,
@@ -3136,7 +3669,12 @@ impl Index {
         }
     }
 
-    /// The questions spot-checked most recently, with their true answers' distances, newest last.
+    /// The queries spot-checked most recently, with their true answers' distances, newest last.
+    pub fn checked_queries(&self) -> Vec<Checked> {
+        self.checked_questions()
+    }
+
+    /// Alias of [`Index::checked_queries`] kept for backward compatibility.
     pub fn checked_questions(&self) -> Vec<Checked> {
         self.monitor().spot.window.iter().cloned().collect()
     }
@@ -4502,5 +5040,259 @@ mod tests {
             assert_eq!(back.ids, vec![next_id as i64]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_and_configs_serialize_to_json() {
+        let d = 16;
+        let x = data(200, d, 301);
+        let tq = data(80, d, 302);
+        let q = data(8, d, 303);
+        let s = Settings {
+            r: 12,
+            l_build: 32,
+            tune: Tune::Off,
+            audit_budget: 1e12,
+            effort_questions: 80,
+            ..Settings::default()
+        };
+        let mut idx = Index::new(d, Metric::Cos, s.clone()).unwrap();
+        idx.build_auto_ids(&x, Some(&tq)).unwrap();
+
+        let out = idx.search(&q, 5, Effort::Target(0.95)).unwrap();
+        let filt = idx.search_filtered(&q, 5, 40, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let spot = idx.audit();
+        let usage = idx.usage_report();
+        let stats = idx.stats();
+        let mem = idx.memory();
+        let prog = idx.progress().now();
+        let diag = idx.diagnostics();
+        let adapt = idx.adapt_queries(&tq).unwrap();
+        idx.delete(0).unwrap();
+        let comp = idx.compact().unwrap();
+        let checked = idx.checked_queries();
+        assert_eq!(checked.len(), idx.checked_questions().len());
+
+        // Every public report, result, error, and config struct must serialize cleanly to valid JSON.
+        for (label, json) in [
+            ("Error", serde_json::to_string(&Error("sample error".into())).unwrap()),
+            ("Settings", serde_json::to_string(&s).unwrap()),
+            ("BuildOptions", serde_json::to_string(&BuildOptions { max_memory_bytes: Some(1 << 20) }).unwrap()),
+            ("LoadOptions", serde_json::to_string(&crate::persist::LoadOptions { max_memory_bytes: Some(1 << 20) }).unwrap()),
+            ("Metric", serde_json::to_string(&Metric::Cos).unwrap()),
+            ("Numbers", serde_json::to_string(&crate::persist::Numbers::Ssd).unwrap()),
+            ("Effort", serde_json::to_string(&Effort::Target(0.95)).unwrap()),
+            ("SearchOut", serde_json::to_string(&out).unwrap()),
+            ("FilteredSearchOut", serde_json::to_string(&filt).unwrap()),
+            ("FilterStrategy", serde_json::to_string(&filt.strategy).unwrap()),
+            ("Stats", serde_json::to_string(&stats).unwrap()),
+            ("Memory", serde_json::to_string(&mem).unwrap()),
+            ("UsageReport", serde_json::to_string(&usage).unwrap()),
+            ("SpotReport", serde_json::to_string(&spot).unwrap()),
+            ("Checked", serde_json::to_string(&checked).unwrap()),
+            ("ProgressNow", serde_json::to_string(&prog).unwrap()),
+            ("Diagnostics", serde_json::to_string(&diag).unwrap()),
+            ("AdaptReport", serde_json::to_string(&adapt).unwrap()),
+            ("CompactReport", serde_json::to_string(&comp).unwrap()),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("{label} produced invalid JSON: {e} -> {json}"));
+            assert!(!v.is_null(), "{label} serialized as null");
+        }
+    }
+
+    #[test]
+    fn cooperative_build_cancel_and_memory_budget_rollback_cleanly() {
+        let d = 16;
+        let n = 600;
+        let x = data(n, d, 401);
+        let ids: Vec<u64> = (0..n as u64).collect();
+        let tq = data(120, d, 402);
+
+        // 1. Pre-cancelled build aborts immediately, leaves index pristine, and consumes cancel so retry succeeds.
+        let s = Settings { r: 12, l_build: 32, tune: Tune::Off, effort_questions: 100, ..Settings::default() };
+        let mut idx = Index::new(d, Metric::Ip, s.clone()).unwrap();
+        idx.cancel_build();
+        let err = idx.build(&x, &ids, Some(&tq)).unwrap_err();
+        assert!(err.is_cancelled(), "expected cancelled error, got: {err}");
+        assert_eq!(idx.len(), 0);
+        assert_eq!(idx.slots_used(), 0);
+        assert_eq!(idx.memory().total, 0);
+        idx.check_invariants();
+        // Cancel was consumed by the aborted build; retry now succeeds cleanly.
+        idx.build(&x, &ids, Some(&tq)).unwrap();
+        assert_eq!(idx.len(), n);
+        idx.check_invariants();
+
+        // 2. Stray cancel_build() after build must NOT break post-build adapt_queries / learn_effort.
+        idx.cancel_build();
+        let rep = idx.adapt_queries(&tq).unwrap();
+        assert!(rep.effort_questions > 0);
+        idx.learn_effort(&tq).unwrap();
+        assert!(idx.has_learned_effort());
+
+        // 3. Concurrent in-flight cancellation from another thread rolls back cleanly and restores Settings.
+        let big_n = 2500;
+        let big_x = data(big_n, d, 403);
+        let big_ids: Vec<u64> = (0..big_n as u64).collect();
+        let mut idx2 = Index::new(d, Metric::Cos, Settings { r: 24, l_build: 96, tune: Tune::Off, ..Settings::default() }).unwrap();
+        let prog = idx2.progress();
+        let handle = std::thread::spawn(move || {
+            // Wait until linking starts (or tiny fallback delay), then cancel.
+            for _ in 0..2000 {
+                if prog.now().done > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            prog.cancel();
+        });
+        let res = idx2.build(&big_x, &big_ids, Some(&tq));
+        handle.join().unwrap();
+        if let Err(e) = res {
+            assert!(e.is_cancelled(), "unexpected build error: {e}");
+            assert_eq!(idx2.len(), 0);
+            assert_eq!(idx2.slots_used(), 0);
+            assert_eq!(idx2.memory().total, 0);
+            assert_eq!(idx2.settings().r, 24);
+            assert!(idx2.tuning().is_none());
+            idx2.check_invariants();
+            // Subsequent clean build works on the same handle.
+            idx2.build(&x, &ids, None).unwrap();
+            assert_eq!(idx2.len(), n);
+        } else {
+            // If build finished on a very fast CPU before the cancel thread ran, index must still be valid.
+            assert_eq!(idx2.len(), big_n);
+            idx2.check_invariants();
+        }
+
+        // 4. BuildOptions::max_memory_bytes rejects undersized budgets before allocating and succeeds when sufficient.
+        let mut idx3 = Index::new(d, Metric::L2, s).unwrap();
+        let too_small = BuildOptions { max_memory_bytes: Some(1024) };
+        let mem_err = idx3.build_with_options(&x, &ids, Some(&tq), None, too_small).unwrap_err();
+        assert!(mem_err.message().contains("max_memory_bytes"), "unexpected message: {mem_err}");
+        assert_eq!(idx3.len(), 0);
+        assert_eq!(idx3.slots_used(), 0);
+        assert_eq!(idx3.memory().total, 0);
+        idx3.check_invariants();
+
+        let enough = BuildOptions { max_memory_bytes: Some(64 * 1024 * 1024) };
+        idx3.build_with_options(&x, &ids, Some(&tq), None, enough).unwrap();
+        assert_eq!(idx3.len(), n);
+        assert!(idx3.memory().total <= 64 * 1024 * 1024);
+        idx3.check_invariants();
+    }
+
+    #[test]
+    fn round2_regressions_memory_budget_popular_links_qtopk_cancel_progress_and_suggest() {
+        // 1. Codex P0-1: popular_links extra storage MUST be accounted for so a budgeted build never exceeds budget.
+        let x_pop: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let ids_pop: Vec<u64> = (0..100).collect();
+        let s_pop = Settings {
+            r: 2,
+            degree_slack: 1.0,
+            code_bits: 0,
+            spare: 0.0,
+            tune: Tune::Off,
+            question_links: Switch::On,
+            popular_links: Switch::On,
+            effort_apart: false,
+            learned_effort: false,
+            q_topk: 10,
+            q_rounds: 1,
+            ..Settings::default()
+        };
+        let mut idx_pop = Index::new(1, Metric::L2, s_pop.clone()).unwrap();
+        let err_pop = idx_pop
+            .build_with_options(&x_pop, &ids_pop, Some(&x_pop), None, BuildOptions { max_memory_bytes: Some(5_700) })
+            .unwrap_err();
+        assert!(err_pop.message().contains("max_memory_bytes"), "unexpected error: {err_pop}");
+        assert_eq!(idx_pop.len(), 0);
+        assert_eq!(idx_pop.memory().total, 0);
+        idx_pop.check_invariants();
+
+        // With sufficient budget, build succeeds and retained memory strictly respects the budget.
+        let est_pop = estimate_build_bytes(100, 1, Metric::L2, &s_pop, x_pop.len(), rayon::current_num_threads()).unwrap();
+        idx_pop
+            .build_with_options(&x_pop, &ids_pop, Some(&x_pop), None, BuildOptions { max_memory_bytes: Some(est_pop) })
+            .unwrap();
+        assert!(idx_pop.memory().total <= est_pop, "memory {} > budget {}", idx_pop.memory().total, est_pop);
+
+        // 2. Codex P0-2: huge q_topk on tiny n must be clamped AND per-query Vec overhead accounted for.
+        let x1 = vec![0.0f32];
+        let q1000 = vec![0.0f32; 1000];
+        let s_qtop = Settings {
+            r: 2,
+            degree_slack: 1.0,
+            spare: 0.0,
+            code_bits: 0,
+            tune: Tune::Off,
+            question_links: Switch::On,
+            popular_links: Switch::Off,
+            effort_apart: false,
+            learned_effort: false,
+            q_topk: 4096,
+            q_rounds: 1,
+            ..Settings::default()
+        };
+        let mut idx_qtop = Index::new(1, Metric::L2, s_qtop.clone()).unwrap();
+        let err_qtop = idx_qtop
+            .build_with_options(&x1, &[0], Some(&q1000), None, BuildOptions { max_memory_bytes: Some(4_053) })
+            .unwrap_err();
+        assert!(err_qtop.message().contains("max_memory_bytes"), "unexpected error: {err_qtop}");
+        assert_eq!(idx_qtop.len(), 0);
+        // For n=2 with 1000 queries, per-query Vec overhead + answers + pairs must exceed naive 16 KB estimate.
+        let est_n2 = estimate_build_bytes(2, 1, Metric::L2, &s_qtop, q1000.len(), 1).unwrap();
+        assert!(est_n2 >= 100_000, "expected >= 100 KB accounting for 1000 query Vecs + pairs, got {est_n2}");
+        let mut idx_qtop2 = Index::new(1, Metric::L2, s_qtop).unwrap();
+        let err_qtop2 = idx_qtop2
+            .build_with_options(&[0.0, 1.0], &[0, 1], Some(&q1000), None, BuildOptions { max_memory_bytes: Some(25_000) })
+            .unwrap_err();
+        assert!(err_qtop2.message().contains("max_memory_bytes"), "unexpected error: {err_qtop2}");
+        assert_eq!(idx_qtop2.len(), 0);
+
+        // 3. Codex P1-1 & P1-2: cancelled build clears stale ProgressNow, and cancel during failed budget attempt
+        //    does NOT poison the next build attempt.
+        let d = 8;
+        let x_small = data(200, d, 501);
+        let ids_small: Vec<u64> = (0..200).collect();
+        let mut idx_p = Index::new(d, Metric::Cos, Settings { r: 8, l_build: 20, tune: Tune::Off, ..Settings::default() }).unwrap();
+        idx_p.progress.phase("linking".into());
+        idx_p.progress.step("linking the items", 199);
+        idx_p.progress.advance(50);
+        idx_p.cancel_build();
+        assert!(idx_p.build(&x_small, &ids_small, None).unwrap_err().is_cancelled());
+        let pnow = idx_p.progress().now();
+        assert_eq!((pnow.phase.as_str(), pnow.step.as_str(), pnow.done, pnow.total), ("", "", 0, 0));
+
+        // Simulate cancel arriving on a budget-rejected attempt: retry must still succeed (not fail with cancelled).
+        let mut idx_b = Index::new(d, Metric::Cos, Settings { r: 8, l_build: 20, tune: Tune::Off, ..Settings::default() }).unwrap();
+        let err_budget = idx_b
+            .build_with_options(&x_small, &ids_small, None, None, BuildOptions { max_memory_bytes: Some(1) })
+            .unwrap_err();
+        assert!(err_budget.message().contains("max_memory_bytes"));
+        idx_b.build(&x_small, &ids_small, None).unwrap();
+        assert_eq!(idx_b.len(), 200);
+
+        // 4. Codex P0-3: stray cancel_build() after build must NOT corrupt tune::plan / tune::time_plan / suggest().
+        let x_s = data(300, d, 502);
+        let tq_s = data(120, d, 503);
+        let mut idx_s = Index::new(
+            d,
+            Metric::Cos,
+            Settings { r: 12, l_build: 32, tune: Tune::Off, effort_questions: 120, ..Settings::default() },
+        )
+        .unwrap();
+        idx_s.build_auto_ids(&x_s, Some(&tq_s)).unwrap();
+        let tenth = idx_s.tenth_distances(&tq_s);
+        let plan_before = crate::tune::plan(&idx_s, &tq_s, &tenth, 0.90, None);
+        assert!(plan_before.is_some());
+        idx_s.cancel_build();
+        // With explicit None (or fresh Progress as suggest() passes), borrowed index's stray cancel is ignored!
+        let fresh = Arc::new(Progress::default());
+        let plan_after = crate::tune::plan(&idx_s, &tq_s, &tenth, 0.90, Some(&fresh));
+        assert!(plan_after.is_some(), "stray cancel_build() corrupted plan() on borrowed index");
+        let sec = crate::tune::time_plan(&idx_s, &tq_s, &plan_after.unwrap(), Some(&fresh));
+        assert!(sec.is_finite() && sec > 0.0, "stray cancel_build() corrupted time_plan(): {sec}");
     }
 }
