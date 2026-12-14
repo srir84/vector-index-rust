@@ -112,7 +112,7 @@ pub use audit::{Checked, Estimate};
 pub use changes::CompactReport;
 pub use effort::MAX_CALIBRATED_K;
 pub use index::{
-    AdaptReport, BuildSpaceKind, Effort, Error, FilterStrategy, FilteredSearchOut, Index, Memory,
+    AdaptReport, BuildOptions, BuildSpaceKind, Effort, Error, FilterStrategy, FilteredSearchOut, Index, Memory,
     Repair, Result, SearchOut, Settings, SpotReport, Stats, Switch, Tune,
 };
 pub use metric::{simd_backend, Metric};
@@ -132,6 +132,89 @@ pub mod __internal {
     pub use crate::codes::{dot_u8, dot_u8_n, Codes, Prepared};
     #[cfg(feature = "research")]
     pub use crate::debug;
+    pub use crate::index::estimate_build_bytes;
     pub use crate::metric::{dot, dot_n, normalize};
     pub use crate::persist::active_snapshot_dir;
+
+    /// IEEE 754 binary16 -> binary32 exact conversion (handles +/-0, subnormals, normals, +/-Inf, NaN).
+    #[inline]
+    pub fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits & 0x8000) as u32) << 16;
+        let exp = ((bits >> 10) & 0x1F) as u32;
+        let mant = (bits & 0x03FF) as u32;
+        let out = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let shift = mant.leading_zeros() - 21; // 1..=10
+                let norm_mant = (mant << shift) & 0x03FF;
+                let f32_exp = (127 - 14 - shift) << 23;
+                sign | f32_exp | (norm_mant << 13)
+            }
+        } else if exp == 31 {
+            if mant == 0 {
+                sign | 0x7F80_0000
+            } else {
+                sign | 0x7FC0_0000 | (mant << 13)
+            }
+        } else {
+            let f32_exp = (exp + (127 - 15)) << 23;
+            sign | f32_exp | (mant << 13)
+        };
+        f32::from_bits(out)
+    }
+
+    /// BFloat16 -> binary32 exact lossless conversion (preserves +/-0, subnormals, normals, +/-Inf, NaN).
+    #[inline]
+    pub fn bf16_to_f32(bits: u16) -> f32 {
+        f32::from_bits((bits as u32) << 16)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{bf16_to_f32, f16_to_f32};
+
+        #[test]
+        fn f16_and_bf16_conversion_covers_all_65536_bit_patterns() {
+            for bits in 0u16..=u16::MAX {
+                let got = f16_to_f32(bits);
+                let sign = (bits >> 15) != 0;
+                let exp = (bits >> 10) & 0x1F;
+                let mant = bits & 0x03FF;
+                if exp == 0 {
+                    if mant == 0 {
+                        assert_eq!(got, 0.0);
+                        assert_eq!(got.is_sign_negative(), sign);
+                    } else {
+                        let expected = (mant as f64) * 2f64.powi(-24);
+                        let expected = if sign { -expected } else { expected } as f32;
+                        assert_eq!(got.to_bits(), expected.to_bits(), "f16 subnormal mismatch for 0x{bits:04X}");
+                    }
+                } else if exp == 31 {
+                    if mant == 0 {
+                        assert!(got.is_infinite() && got.is_sign_negative() == sign);
+                    } else {
+                        assert!(got.is_nan(), "f16 NaN mismatch for 0x{bits:04X}");
+                    }
+                } else {
+                    let expected = (1.0 + (mant as f64) / 1024.0) * 2f64.powi(exp as i32 - 15);
+                    let expected = if sign { -expected } else { expected } as f32;
+                    assert_eq!(got.to_bits(), expected.to_bits(), "f16 normal mismatch for 0x{bits:04X}");
+                }
+            }
+            for bits in 0u16..=u16::MAX {
+                let got = bf16_to_f32(bits);
+                assert_eq!(got.to_bits(), (bits as u32) << 16);
+                let exp = (bits >> 7) & 0xFF;
+                let mant = bits & 0x7F;
+                if exp == 0xFF && mant != 0 {
+                    assert!(got.is_nan());
+                } else if exp == 0xFF {
+                    assert!(got.is_infinite());
+                } else {
+                    assert!(got.is_finite());
+                }
+            }
+        }
+    }
 }

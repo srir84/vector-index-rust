@@ -589,3 +589,209 @@ def test_allowlist_filtering(tmp_path):
     ids_ssd, _, _, info_ssd = ssd.search_filtered(q[:4], small_ids, k=5, list_size=64)
     assert info_ssd["strategy"] == "exact"
     assert np.array_equal(ids_ssd, ids1[:4])
+
+
+def test_f16_bf16_conversion_build_cancel_memory_budget_and_checked_queries():
+    """Verify float16/bfloat16 input conversion, build max_memory_bytes, cancel_build, and checked_queries alias."""
+    import threading
+    import time
+
+    rng = np.random.default_rng(103)
+    x16 = rng.standard_normal((300, 16)).astype(np.float16)
+    tq16 = rng.standard_normal((80, 16)).astype(np.float16)
+    q16 = rng.standard_normal((12, 16)).astype(np.float16)
+    x32 = x16.astype(np.float32)
+    tq32 = tq16.astype(np.float32)
+    q32 = q16.astype(np.float32)
+
+    # 1. float16 build/search/search_filtered/adapt/learn_effort/mutations match float32 exactly
+    idx16 = vindex.Index(16, metric="l2", r=12, l_build=32, tune="off", code_bits=0, effort_questions=80, audit_budget=1e12)
+    idx32 = vindex.Index(16, metric="l2", r=12, l_build=32, tune="off", code_bits=0, effort_questions=80, audit_budget=1e12)
+    idx16.build(x16, train_queries=tq16)
+    idx32.build(x32, train_queries=tq32)
+
+    a = idx16.search(q16, k=5, target=0.95)
+    b = idx32.search(q32, k=5, target=0.95)
+    assert np.array_equal(a[0], b[0]) and np.allclose(a[1], b[1], atol=0.0, rtol=0.0)
+
+    a1 = idx16.search(q16[0], k=5, target=0.95)
+    b1 = idx32.search(q32[0], k=5, target=0.95)
+    assert np.array_equal(a1[0], b1[0]) and np.allclose(a1[1], b1[1], atol=0.0, rtol=0.0)
+
+    fa = idx16.search_filtered(q16[:4], np.arange(20, dtype=np.int64), k=5, list_size=40)
+    fb = idx32.search_filtered(q32[:4], np.arange(20, dtype=np.int64), k=5, list_size=40)
+    assert np.array_equal(fa[0], fb[0]) and np.allclose(fa[1], fb[1], atol=0.0, rtol=0.0)
+
+    # Mutations, adapt_queries, learn_effort with float16 (1D + 2D)
+    v16 = rng.standard_normal(16).astype(np.float16)
+    idx16.add(5000, v16)
+    idx16.update(5000, q16[0])
+    idx16.add_batch(np.array([5001, 5002], dtype=np.int64), q16[:2])
+    idx16.upsert_batch(np.array([5001, 5003], dtype=np.int64), q16[2:4])
+    idx16.adapt_queries(tq16)
+    idx16.learn_effort(tq16)
+    assert len(idx16) == 304
+
+    # 2. checked_queries() matches checked_questions()
+    idx16.search(q16, k=5, target=0.95)
+    idx16.audit()
+    cq1 = idx16.checked_queries()
+    cq2 = idx16.checked_questions()
+    assert cq1.shape == cq2.shape and cq1.shape[0] > 0
+    assert np.array_equal(cq1, cq2)
+
+    # 3. Non-contiguous, Fortran, negative-stride, unaligned, read-only, big-endian >f2 and >f4 arrays
+    edge = np.array(
+        [
+            [0.0, -0.0, np.float16(2**-24), np.float16(-2**-15), np.float16(65504.0), np.float16(-1.5), np.float16(0.125), np.float16(42.0)],
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        ],
+        dtype=np.float16,
+    )
+    idx_e = vindex.Index(8, metric="l2", r=2, l_build=8, tune="off", code_bits=0, learned_effort=False)
+    idx_e.build(edge)
+    ro = edge.copy()
+    ro.flags.writeable = False
+    raw = bytearray(1 + edge.nbytes)
+    raw[1:] = edge.tobytes()
+    unaligned_f16 = np.frombuffer(raw, dtype=np.float16, offset=1).reshape(2, 8)
+    for variant, expected_ids in (
+        (ro, [0, 1]),
+        (np.asfortranarray(edge), [0, 1]),
+        (edge[::-1], [1, 0]),  # genuine negative stride
+        (unaligned_f16, [0, 1]),
+        (edge.astype(">f2"), [0, 1]),
+        (edge.astype(">f4"), [0, 1]),
+    ):
+        ids_v, dists_v, _ = idx_e.search(variant, k=1, list_size=8)
+        assert ids_v.ravel().tolist() == expected_ids
+        assert np.allclose(dists_v.ravel(), [0.0, 0.0], atol=0.0)
+
+    # 1D negative-stride and big-endian float16 search / add / update
+    rev_1d = edge[0][::-1].copy()[::-1]
+    be_1d = edge[1].astype(">f2")
+    assert int(idx_e.search(edge[0, ::-1][::-1], k=1, list_size=8)[0][0]) == 0
+    assert int(idx_e.search(be_1d, k=1, list_size=8)[0][0]) == 1
+    idx_e.add(10, be_1d[::-1])  # genuine negative-stride big-endian 1D f16
+    assert int(idx_e.search(be_1d[::-1], k=1, list_size=8)[0][0]) == 10
+    idx_e.update(10, rev_1d)
+
+    # 4. NaN / Inf in float16 raise ValueError; uint16 / float64 / 3D float16 / spoofed subclass raise TypeError
+    nan16 = np.zeros((2, 16), dtype=np.float16)
+    nan16[0, 3] = np.float16("nan")
+    inf16 = np.zeros((2, 16), dtype=np.float16)
+    inf16[1, 0] = np.float16("inf")
+    with pytest.raises(ValueError, match="not finite"):
+        idx16.search(nan16, k=5, list_size=20)
+    with pytest.raises(ValueError, match="not finite"):
+        idx16.search(inf16, k=5, list_size=20)
+    with pytest.raises(TypeError):
+        idx16.search(np.zeros((2, 16), dtype=np.uint16), k=5)
+    with pytest.raises(TypeError, match="float64"):
+        idx16.search(np.zeros((2, 16), dtype=np.float64), k=5)
+    with pytest.raises(TypeError, match="3D"):
+        idx16.search(np.zeros((1, 2, 16), dtype=np.float16), k=5)
+
+    # Claude P1-4: ndarray subclass spoofing `.dtype = float16` over real float64 buffer MUST be rejected via C descriptor
+    class _SpoofedF16(np.ndarray):
+        @property
+        def dtype(self):
+            return np.dtype(np.float16)
+
+    spoofed = np.zeros((2, 4), dtype=np.float64).view(_SpoofedF16)
+    with pytest.raises(TypeError, match="float64"):
+        idx16.search(spoofed, k=5)
+
+    # Claude P1-1 & P1-2 / Codex P1-4: huge 0-stride broadcast arrays MUST fail fast BEFORE materializing!
+    huge_bc = np.broadcast_to(np.ones(16, dtype=np.float16), (10_000_000, 16))
+    with pytest.raises(ValueError, match="max_memory_bytes"):
+        vindex.Index(16, metric="cos", tune="off").build(huge_bc, max_memory_bytes=1024)
+    # Huge broadcast train_queries even when question_links="off" and learned_effort=False
+    tiny_x = np.ones((2, 16), dtype=np.float32)
+    with pytest.raises(ValueError, match="max_memory_bytes"):
+        vindex.Index(16, metric="cos", tune="off", question_links="off", learned_effort=False).build(
+            tiny_x, train_queries=huge_bc, max_memory_bytes=1024
+        )
+    # Huge broadcast ids / order length mismatch rejected before materializing
+    huge_ids = np.broadcast_to(np.int64(0), (10_000_000,))
+    with pytest.raises(ValueError, match="entries"):
+        vindex.Index(16, metric="cos", tune="off").build(tiny_x, ids=huge_ids)
+    with pytest.raises(ValueError, match="entries"):
+        vindex.Index(16, metric="cos", tune="off").build(tiny_x, order=huge_ids)
+    wrong_cols_bc = np.broadcast_to(np.ones(17, dtype=np.float16), (10_000_000, 17))
+    with pytest.raises(ValueError, match="columns"):
+        idx16.search(wrong_cols_bc, k=5)
+
+    # Codex R2 P1-2: cancel_build() during a failed Python validation attempt must NOT poison the next build
+    idx_bad = vindex.Index(16, metric="cos", tune="off")
+    idx_bad.cancel_build()
+    with pytest.raises(ValueError, match="non-negative"):
+        idx_bad.build(tiny_x, ids=np.array([-1, 0], dtype=np.int64))
+    idx_bad.build(tiny_x)
+    assert len(idx_bad) == 2
+
+    # Real ml_dtypes.bfloat16 exact float32-reference round-trip (installed in CI)
+    try:
+        import ml_dtypes  # type: ignore[import-not-found]
+    except ImportError:
+        ml_dtypes = None
+    if ml_dtypes is not None:
+        xb = x32.astype(ml_dtypes.bfloat16)
+        qb = q32.astype(ml_dtypes.bfloat16)
+        xb32 = xb.astype(np.float32)
+        qb32 = qb.astype(np.float32)
+        idx_bf = vindex.Index(16, metric="l2", r=12, l_build=32, tune="off", code_bits=0, learned_effort=False)
+        idx_bf_ref = vindex.Index(16, metric="l2", r=12, l_build=32, tune="off", code_bits=0, learned_effort=False)
+        idx_bf.build(xb)
+        idx_bf_ref.build(xb32)
+        bf_out = idx_bf.search(qb, k=5, list_size=40)
+        ref_out = idx_bf_ref.search(qb32, k=5, list_size=40)
+        assert np.array_equal(bf_out[0], ref_out[0])
+        assert np.allclose(bf_out[1], ref_out[1], atol=0.0, rtol=0.0)
+        # Also test big-endian bfloat16 and 1D bfloat16 query
+        bf_be = idx_bf.search(qb.astype(np.dtype(ml_dtypes.bfloat16).newbyteorder(">")), k=5, list_size=40)
+        assert np.array_equal(bf_be[0], ref_out[0])
+        bf_1d = idx_bf.search(qb[0], k=5, list_size=40)
+        assert np.array_equal(bf_1d[0], ref_out[0][0])
+
+    # 5. Build max_memory_bytes guard rejects undersized budgets cleanly and leaves index reusable
+    idx_mem = vindex.Index(16, metric="cos", r=12, l_build=32, tune="off")
+    with pytest.raises(ValueError, match="max_memory_bytes"):
+        idx_mem.build(x32, max_memory_bytes=512)
+    assert len(idx_mem) == 0
+    idx_mem.build(x32, max_memory_bytes=32 * 1024 * 1024)
+    assert len(idx_mem) == 300
+
+    # 6. Cooperative cancel_build() (pre-cancelled + concurrent thread) leaves index clean and retryable
+    idx_c = vindex.Index(16, metric="cos", r=12, l_build=32, tune="off")
+    idx_c.cancel_build()
+    with pytest.raises(ValueError, match="cancelled"):
+        idx_c.build(x32)
+    assert len(idx_c) == 0
+    idx_c.build(x32)
+    assert len(idx_c) == 300
+
+    big_x = rng.standard_normal((2500, 16)).astype(np.float32)
+    idx_cc = vindex.Index(16, metric="cos", r=24, l_build=96, tune="off")
+
+    def _canceller():
+        for _ in range(2000):
+            if idx_cc.build_progress()["done"] > 0:
+                break
+            time.sleep(0.0002)
+        idx_cc.cancel_build()
+
+    th = threading.Thread(target=_canceller)
+    th.start()
+    try:
+        idx_cc.build(big_x)
+    except ValueError as exc:
+        assert "cancelled" in str(exc)
+        assert len(idx_cc) == 0
+        # Retry cleanly after rollback
+        idx_cc.build(x32)
+        assert len(idx_cc) == 300
+    else:
+        assert len(idx_cc) == 2500
+    finally:
+        th.join()

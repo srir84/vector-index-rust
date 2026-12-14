@@ -94,17 +94,41 @@ pub fn trial_size(n: usize) -> usize {
     n.min((n / 5).max(20_000)).min(100_000)
 }
 
-/// Pick links per item and slack for these items and sample questions; None when there is too little data.
-pub fn pick(base: &Settings, metric: Metric, dim: usize, x: &[f32], train_q: &[f32], progress: &Arc<Progress>) -> Option<Tuning> {
+/// Pick links per item and slack for these items and sample questions; None when there is too little data
+/// or when cooperative cancellation / memory budget prevents running trials.
+#[allow(clippy::too_many_arguments)]
+pub fn pick(
+    base: &Settings,
+    metric: Metric,
+    dim: usize,
+    x: &[f32],
+    train_q: &[f32],
+    progress: &Arc<Progress>,
+    max_memory_bytes: Option<usize>,
+) -> Option<Tuning> {
+    if progress.is_cancelled() {
+        return None;
+    }
     let (n, nt) = (x.len() / dim, train_q.len() / dim);
     if n < MIN_ITEMS || nt < MIN_QUESTIONS {
         return None;
     }
-    let mut rows = Rng::new(base.seed ^ 0x7475_6e65).sample(n, trial_size(n));
+    let m = trial_size(n);
+    let threads = rayon::current_num_threads().max(1);
+    if let Some(budget) = max_memory_bytes {
+        // Need room for the trial sample copy (`m * dim * 4`), sampling indices (`n * usize`), and one baseline trial.
+        let sample_bytes = m.checked_mul(dim).and_then(|v| v.checked_mul(4))?;
+        let idx_bytes = n.checked_mul(std::mem::size_of::<usize>())?;
+        let trial_base = crate::index::estimate_build_bytes(m, dim, metric, base, train_q.len(), threads).ok()?;
+        if sample_bytes.saturating_add(idx_bytes).saturating_add(trial_base) > budget {
+            return None;
+        }
+    }
+    let mut rows = Rng::new(base.seed ^ 0x7475_6e65).sample(n, m);
     rows.sort_unstable();
     let xs: Vec<f32> = rows.iter().flat_map(|&i| x[i * dim..(i + 1) * dim].iter().copied()).collect();
     let nm = (nt / 4).min(1000);
-    Some(search(base, First::Settings(base), metric, dim, &xs, train_q, nm, progress))
+    Some(search(base, First::Settings(base), metric, dim, &xs, train_q, nm, progress, Some(n), max_memory_bytes))
 }
 
 fn switch_name(s: Switch) -> &'static str {
@@ -183,14 +207,19 @@ struct Ctx<'a> {
     kept: Vec<(usize, Held<'a>, Plan)>,
     /// The build's progress, shared with each trial build.
     progress: Arc<Progress>,
+    /// Full-index item count when tuning for a build (used to check `max_memory_bytes` against full-size builds).
+    full_n: Option<usize>,
+    /// Optional peak RAM budget enforced on both trials and full-size builds.
+    max_memory_bytes: Option<usize>,
 }
 
 impl<'a> Ctx<'a> {
     /// Time the index itself as the first trial: its items must be the trial items.
     fn try_existing(&mut self, idx: &'a Index) -> Option<usize> {
         let t0 = Instant::now();
+        let cancel = Some(self.progress.as_ref());
         let td = self.tenth.get_or_insert_with(|| idx.tenth_distances(&self.scaled));
-        let plan = plan(idx, self.timing_q, td, self.base.tune_target);
+        let plan = plan(idx, self.timing_q, td, self.base.tune_target, cancel);
         self.trials.push(Trial {
             r: idx.s.r,
             alpha: idx.s.alpha,
@@ -198,7 +227,10 @@ impl<'a> Ctx<'a> {
             rerank: idx.s.rerank,
             links: "as built".to_string(),
             question_links: idx.train_q.is_some(),
-            searches_per_s: plan.map(|p| 1.0 / time_plan(idx, self.timing_q, &p)),
+            searches_per_s: plan.and_then(|p| {
+                let s = time_plan(idx, self.timing_q, &p, cancel);
+                (s.is_finite() && s > 0.0).then_some(1.0 / s)
+            }),
             checks: plan.map(|p| p.checks),
             bytes_per_item: bytes_per_item(&idx.s, idx.dim),
             seconds: t0.elapsed().as_secs_f64(),
@@ -211,8 +243,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// Build and time one choice (once: a choice tried before is looked up); returns its place in `trials`, or None
-    /// when it is over the memory limit or fails to build.
+    /// when it is over the memory limit, cancelled, or fails to build.
     fn try_one(&mut self, s: &Settings) -> Option<usize> {
+        if self.progress.is_cancelled() {
+            return None;
+        }
         let links = switch_name(s.question_links);
         if let Some(i) = self.trials.iter().position(|t| t.r == s.r && t.alpha == s.alpha && t.code_bits == s.code_bits && t.links == links) {
             return Some(i);
@@ -223,14 +258,55 @@ impl<'a> Ctx<'a> {
         if self.base.max_bytes_per_item > 0 && bytes > self.base.max_bytes_per_item as f64 {
             return None;
         }
+        if let Some(budget) = self.max_memory_bytes {
+            let threads = rayon::current_num_threads().max(1);
+            // Skip any candidate whose full-size build would exceed `max_memory_bytes`.
+            if let Some(full_n) = self.full_n {
+                let full_est = crate::index::estimate_build_bytes(
+                    full_n,
+                    self.dim,
+                    self.metric,
+                    &s,
+                    self.build_q.len() + self.timing_q.len(),
+                    threads,
+                )
+                .ok()?;
+                if full_est > budget {
+                    return None;
+                }
+            }
+            // Account for the trial sample copy (`xs`), currently held trial indexes, and this trial's peak build RAM.
+            let sample_bytes = self.xs.len().saturating_mul(4);
+            let held_bytes: usize = self.kept.iter().map(|(_, h, _)| h.get().memory().total).sum();
+            let trial_est = crate::index::estimate_build_bytes(self.ids.len(), self.dim, self.metric, &s, self.build_q.len(), threads).ok()?;
+            if sample_bytes.saturating_add(held_bytes).saturating_add(trial_est) > budget {
+                return None;
+            }
+        }
         let mut idx = Index::new(self.dim, self.metric, s.clone()).ok()?;
         self.progress.phase(format!("trial {}: {} links per item, slack {}", self.trials.len() + 1, s.r, s.alpha));
         idx.progress = self.progress.clone();
         idx.build_trial(self.xs, &self.ids, Some(self.build_q)).ok()?;
+        if self.progress.is_cancelled() {
+            return None;
+        }
         self.progress.step("timing the trial", 0);
+        let cancel = Some(self.progress.as_ref());
         let td = self.tenth.get_or_insert_with(|| idx.tenth_distances(&self.scaled));
-        let plan = plan(&idx, self.timing_q, td, self.base.tune_target);
-        let sps = plan.map(|p| 1.0 / time_plan(&idx, self.timing_q, &p));
+        if self.progress.is_cancelled() {
+            return None;
+        }
+        let plan = plan(&idx, self.timing_q, td, self.base.tune_target, cancel);
+        if self.progress.is_cancelled() {
+            return None;
+        }
+        let sps = plan.and_then(|p| {
+            let sec = time_plan(&idx, self.timing_q, &p, cancel);
+            (sec.is_finite() && sec > 0.0).then_some(1.0 / sec)
+        });
+        if self.progress.is_cancelled() {
+            return None;
+        }
         self.trials.push(Trial {
             r: s.r,
             alpha: s.alpha,
@@ -269,10 +345,17 @@ impl<'a> Ctx<'a> {
                 _ => f64::INFINITY,
             })
             .collect();
+        let cancel = Some(self.progress.as_ref());
         for _ in 0..rounds {
+            if self.progress.is_cancelled() {
+                return;
+            }
             for (j, &i) in who.iter().enumerate() {
+                if self.progress.is_cancelled() {
+                    return;
+                }
                 if let Some((_, held, p)) = self.kept.iter().find(|k| k.0 == i) {
-                    t[j] = t[j].min(time_plan(held.get(), self.timing_q, p));
+                    t[j] = t[j].min(time_plan(held.get(), self.timing_q, p, cancel));
                 }
             }
         }
@@ -320,16 +403,28 @@ impl<'a> Ctx<'a> {
     /// A round: try each choice (listed plainest first: the one in use, then the rest), time them together, and keep
     /// the plainest of the tied fastest. Only the start and the round's pick stay built.
     fn round(&mut self, start: Option<usize>, first: Option<usize>, choices: &[Settings]) -> Option<usize> {
+        if self.progress.is_cancelled() {
+            return None;
+        }
         let mut round: Vec<usize> = first.into_iter().collect();
         for s in choices {
+            if self.progress.is_cancelled() {
+                return None;
+            }
             if let Some(i) = self.try_one(s) {
                 if !round.contains(&i) {
                     round.push(i);
                 }
             }
         }
+        if self.progress.is_cancelled() {
+            return None;
+        }
         let timed: Vec<usize> = round.iter().copied().filter(|i| self.kept.iter().any(|k| k.0 == *i)).collect();
         self.time_together(&timed);
+        if self.progress.is_cancelled() {
+            return None;
+        }
         let pick = self.plainest(&round).or_else(|| first.filter(|&i| self.trials[i].searches_per_s.is_some()));
         self.kept.retain(|k| Some(k.0) == start || Some(k.0) == pick);
         pick
@@ -354,6 +449,8 @@ pub(crate) fn search<'a>(
     train_q: &'a [f32],
     nm: usize,
     progress: &Arc<Progress>,
+    full_n: Option<usize>,
+    max_memory_bytes: Option<usize>,
 ) -> Tuning {
     let started = Instant::now();
     let nt = train_q.len() / dim;
@@ -376,6 +473,8 @@ pub(crate) fn search<'a>(
         trials: Vec::new(),
         kept: Vec::new(),
         progress: progress.clone(),
+        full_n,
+        max_memory_bytes,
     };
     let start = match first {
         First::Settings(s) => c.try_one(s),
@@ -404,12 +503,15 @@ pub(crate) fn search<'a>(
     let start_r = start.map_or(base.r, |i| c.trials[i].r);
     let mut best = start;
     for again in [false, true] {
+        if c.progress.is_cancelled() {
+            break;
+        }
         let Some(top) = lead.filter(|&t| Some(t) != start) else { break };
         if c.clear_win(start, top) {
             best = Some(top);
             break;
         }
-        if again || c.trials[top].r == start_r {
+        if again || c.trials[top].r == start_r || c.progress.is_cancelled() {
             break;
         }
         lead = c.round(start, None, &slack(start_r));
@@ -433,11 +535,14 @@ pub(crate) fn search<'a>(
 /// Where the trial reaches `target` accuracy on the timing questions: its learned effort's accuracy at each target
 /// (read as never going down, as the validation reads curves), and the two targets around the crossing. None when
 /// it never gets there.
-pub(crate) fn plan(idx: &Index, q: &[f32], tenth: &[f32], target: f64) -> Option<Plan> {
+pub(crate) fn plan(idx: &Index, q: &[f32], tenth: &[f32], target: f64, cancel: Option<&Progress>) -> Option<Plan> {
     let nq = tenth.len();
     let mut acc: Vec<f64> = Vec::with_capacity(TARGETS.len());
     let mut chk = Vec::with_capacity(TARGETS.len());
     for &t in TARGETS.iter() {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return None;
+        }
         let out = idx.search_quiet(q, 10, Effort::Target(t), true).ok()?;
         let correct: usize = out
             .dists
@@ -460,9 +565,12 @@ pub(crate) fn plan(idx: &Index, q: &[f32], tenth: &[f32], target: f64) -> Option
 
 /// One core: seconds per search at the plan's target, between the times at its two targets. Each is the fastest of
 /// `RUNS` runs of at least `MIN_RUN_S`.
-pub(crate) fn time_plan(idx: &Index, q: &[f32], p: &Plan) -> f64 {
+pub(crate) fn time_plan(idx: &Index, q: &[f32], p: &Plan, cancel: Option<&Progress>) -> f64 {
     let nq = q.len() / idx.dim;
     let sec = |t: f64| -> f64 {
+        if cancel.is_some_and(Progress::is_cancelled) {
+            return f64::INFINITY;
+        }
         let t0 = Instant::now();
         let _ = idx.search_quiet(q, 10, Effort::Target(t), false); // warm-up, and how long one pass takes
         let repeat = ((MIN_RUN_S / t0.elapsed().as_secs_f64().max(1e-6)).ceil() as usize).max(1);
@@ -470,6 +578,9 @@ pub(crate) fn time_plan(idx: &Index, q: &[f32], p: &Plan) -> f64 {
             .map(|_| {
                 let t0 = Instant::now();
                 for _ in 0..repeat {
+                    if cancel.is_some_and(Progress::is_cancelled) {
+                        return f64::INFINITY;
+                    }
                     let _ = idx.search_quiet(q, 10, Effort::Target(t), false);
                 }
                 t0.elapsed().as_secs_f64() / repeat as f64
@@ -498,7 +609,7 @@ mod tests {
         let d = 8;
         let (x, tq) = (data(12_000, d, 1), data(1_000, d, 2));
         let s = Settings { l_build: 40, effort_questions: 400, ..Settings::default() };
-        let t = pick(&s, Metric::L2, d, &x, &tq, &Arc::default()).unwrap();
+        let t = pick(&s, Metric::L2, d, &x, &tq, &Arc::default(), None).unwrap();
         assert_eq!((t.trial_items, t.timing_questions), (12_000, 250));
         assert_eq!((t.trials[0].r, t.trials[0].alpha), (32, 1.2), "the current settings are timed first");
         // links first, then slack at the fastest links (and again at the start's when new links lose at the end)
@@ -507,10 +618,10 @@ mod tests {
         assert!(t.trials.iter().all(|tr| tr.searches_per_s.is_some()));
         // a memory limit leaves out the choices that keep more
         let lim = Settings { max_bytes_per_item: bytes_per_item(&Settings { r: 48, ..s.clone() }, d) as usize, ..s.clone() };
-        let t = pick(&lim, Metric::L2, d, &x, &tq, &Arc::default()).unwrap();
+        let t = pick(&lim, Metric::L2, d, &x, &tq, &Arc::default(), None).unwrap();
         assert!(t.trials.iter().all(|tr| tr.r <= 48));
         // too little data: nothing is tried
-        assert!(pick(&s, Metric::L2, d, &x[..9_000 * d], &tq, &Arc::default()).is_none());
+        assert!(pick(&s, Metric::L2, d, &x[..9_000 * d], &tq, &Arc::default(), None).is_none());
     }
 
     #[test]

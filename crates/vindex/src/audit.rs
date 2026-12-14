@@ -30,7 +30,7 @@ pub struct Sample {
 }
 
 /// A spot-checked question.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Checked {
     pub q: Vec<f32>,
     pub effort: Effort,
@@ -59,7 +59,7 @@ pub struct Sums {
 }
 
 /// One kind of search's estimate.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Estimate {
     pub label: String,
     pub questions: u64,

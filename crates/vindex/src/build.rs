@@ -55,6 +55,36 @@ pub fn out_links_batch(g: &Graph, sp: &BuildSpace, start: u32, items: &[u32], l:
     (res.into_iter().map(|x| x.0).collect(), checks)
 }
 
+/// Out-links for a batch of new items with cooperative cancellation checks. Returns `None` if cancelled.
+pub(crate) fn out_links_batch_cancellable(
+    g: &Graph,
+    sp: &BuildSpace,
+    start: u32,
+    items: &[u32],
+    l: usize,
+    r: usize,
+    alpha: f32,
+    progress: &crate::progress::Progress,
+) -> Option<(Vec<Vec<u32>>, u64)> {
+    if progress.is_cancelled() {
+        return None;
+    }
+    let res: Option<Vec<(Vec<u32>, u64)>> = items
+        .par_iter()
+        .map_init(LinkScratch::default, |s, &u| {
+            if progress.is_cancelled() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(r);
+            let c = out_links_one(g, sp, start, u, l, r, alpha, s, &mut out);
+            Some((out, c))
+        })
+        .collect();
+    let res = res?;
+    let checks = res.iter().map(|x| x.1).sum();
+    Some((res.into_iter().map(|x| x.0).collect(), checks))
+}
+
 /// Give every item a new item links to a link back. A list that grows past the slots is pruned back to `r`,
 /// with its current alive links plus the new ones as candidates. Lists are worked out in parallel, then written.
 pub fn back_links(g: &mut Graph, sp: &BuildSpace, new_items: &[u32], r: usize, alpha: f32) {

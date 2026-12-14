@@ -16,6 +16,7 @@ _Switch = Literal["auto", "on", "off"]
 _BuildSpace = Literal["auto", "same", "flipped"]
 _Tune = Literal["auto", "off"]
 _Repair = Literal["occlude", "prune", "append"]
+_VecArray = NDArray[np.float32] | NDArray[np.float16]
 
 class Index:
     """Self-tuning embedded vector search index safe to share across Python threads.
@@ -74,26 +75,32 @@ class Index:
 
     def build(
         self,
-        x: NDArray[np.float32],
+        x: _VecArray,
         ids: NDArray[np.int64] | None = None,
-        train_queries: NDArray[np.float32] | None = None,
+        train_queries: _VecArray | None = None,
         threads: int | None = None,
         order: NDArray[np.int64] | None = None,
         *,
-        train_questions: NDArray[np.float32] | None = None,
+        train_questions: _VecArray | None = None,
+        max_memory_bytes: int | None = None,
     ) -> None:
-        """Build the index from `(n, dim)` float32 vectors.
+        """Build the index from `(n, dim)` `float32` (or `float16`/`bfloat16`) vectors.
 
         `ids` defaults to `0..n`. `train_queries` is optional: when provided (with `tune="auto"`,
         the default), the index self-tunes graph degree, slack, quantization width, rerank depth,
         and per-query search effort automatically. When omitted, the index builds immediately for
-        Day-0 search and can be adapted later with `adapt_queries()`.
+        Day-0 search and can be adapted later with `adapt_queries()`. Pass `max_memory_bytes` to
+        enforce a peak RAM budget before allocating build buffers.
         """
+        ...
+
+    def cancel_build(self) -> None:
+        """Request cooperative cancellation of an in-flight `build()` from another thread."""
         ...
 
     def search(
         self,
-        q: NDArray[np.float32],
+        q: _VecArray,
         k: int = 10,
         list_size: int | None = None,
         target: float | None = None,
@@ -103,7 +110,8 @@ class Index:
         """Search for the `k` nearest items.
 
         Accepts a 2D `(nq, dim)` batch (returning `(nq, k)` ids, `(nq, k)` dists, `(nq,)` checks)
-        or a 1D `(dim,)` single query (returning `(k,)` ids, `(k,)` dists, and scalar `int` checks).
+        or a 1D `(dim,)` single query (returning `(k,)` ids, `(k,)` dists, and scalar `int` checks),
+        in `float32`, `float16`, or `bfloat16`.
         When both `list_size` and `target` are `None`, uses `target=0.95` if calibrated and `k <= 100`, else `list_size=max(100, 2*k)`.
         Pass `allow` for constrained ID-allowlist filtering (incompatible with `target`).
         """
@@ -111,7 +119,7 @@ class Index:
 
     def search_filtered(
         self,
-        q: NDArray[np.float32],
+        q: _VecArray,
         allow: NDArray[np.int64] | Iterable[int],
         k: int = 10,
         list_size: int | None = None,
@@ -122,7 +130,7 @@ class Index:
 
     def adapt_queries(
         self,
-        queries: NDArray[np.float32],
+        queries: _VecArray,
         threads: int | None = None,
     ) -> dict[str, Any]:
         """Adapt an existing index to real query traffic without rebuilding the base graph.
@@ -149,18 +157,18 @@ class Index:
         """Load a saved index folder. `vectors="ram"` (default) supports search + mutation; `vectors="ssd"` maps full vectors read-only."""
         ...
 
-    def add(self, id: int, x: NDArray[np.float32]) -> None: ...
+    def add(self, id: int, x: _VecArray) -> None: ...
     def delete(self, id: int) -> None: ...
-    def update(self, id: int, x: NDArray[np.float32]) -> None: ...
-    def add_batch(self, ids: NDArray[np.int64], x: NDArray[np.float32], threads: int | None = None) -> None: ...
+    def update(self, id: int, x: _VecArray) -> None: ...
+    def add_batch(self, ids: NDArray[np.int64], x: _VecArray, threads: int | None = None) -> None: ...
     def delete_batch(self, ids: NDArray[np.int64]) -> None: ...
-    def upsert_batch(self, ids: NDArray[np.int64], x: NDArray[np.float32], threads: int | None = None) -> None: ...
+    def upsert_batch(self, ids: NDArray[np.int64], x: _VecArray, threads: int | None = None) -> None: ...
     def compact(self, threads: int | None = None) -> dict[str, Any]: ...
     def learn_effort(
         self,
-        train_queries: NDArray[np.float32] | None = None,
+        train_queries: _VecArray | None = None,
         *,
-        train_questions: NDArray[np.float32] | None = None,
+        train_questions: _VecArray | None = None,
         threads: int | None = None,
     ) -> None: ...
     def effort_table(self, target: float, k: int = 10) -> tuple[list[int], list[float]]: ...
@@ -173,5 +181,6 @@ class Index:
     def tuning(self) -> dict[str, Any] | None: ...
     def diagnostics(self) -> list[dict[str, Any]]: ...
     def suggest(self, threads: int | None = None) -> list[dict[str, Any]]: ...
+    def checked_queries(self) -> NDArray[np.float32]: ...
     def checked_questions(self) -> NDArray[np.float32]: ...
     def reset_usage(self) -> None: ...

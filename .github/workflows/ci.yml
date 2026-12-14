@@ -53,7 +53,7 @@ jobs:
       - name: Build Python package
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv numpy maturin pytest
+          uv pip install --python .venv numpy maturin pytest ml_dtypes
           tools/build_py.sh
       - name: Python tests and wheel smoke test
         run: |

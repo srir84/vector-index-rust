@@ -89,7 +89,7 @@ pub fn simd_backend() -> &'static str {
 }
 
 /// The closeness formula.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Metric {
     Cos,
     Ip,

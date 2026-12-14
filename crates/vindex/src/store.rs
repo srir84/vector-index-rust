@@ -20,6 +20,18 @@ impl Store {
         Store::Ram { dim, data: vec![0.0; capacity * dim] }
     }
 
+    /// Fallible RAM store allocation (returns `None` on overflow or OOM instead of aborting).
+    pub fn try_ram(dim: usize, capacity: usize) -> Option<Self> {
+        let count = capacity.checked_mul(dim)?;
+        if count.checked_mul(std::mem::size_of::<f32>())? > isize::MAX as usize {
+            return None;
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(count).ok()?;
+        data.resize(count, 0.0);
+        Some(Store::Ram { dim, data })
+    }
+
     /// Map `path` (written by `persist`) read-only. Rows must be complete.
     /// Rejects symlinks and non-regular files (such as `/dev/zero` or FIFOs) before mapping.
     pub fn mapped(path: &Path, dim: usize) -> std::io::Result<Self> {

@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use serde::Serialize;
+
 use crate::build::{back_links, back_links_tracked, out_links_batch, out_links_one, LinkScratch};
 use crate::graph::Graph;
 use crate::index::{space_of, BuildHealth, Error, Index, Repair, Result, Tune, NO_ID};
@@ -16,7 +18,7 @@ use crate::store::Store;
 const MAX_SLOTS: usize = (1usize << 31) - 1;
 
 /// Summary returned by [`Index::compact`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CompactReport {
     /// Live items packed contiguously into slots `0..live_items`.
     pub live_items: usize,
