@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vindex-rs"
-version = "0.2.0"
+version = "0.3.0"
 description = "Self-tuning embedded vector search index with quantized SIMD traversal, OOD/MIPS query links, and recall-targeted search"
 readme = "../../README.md"
 license = { file = "LICENSE" }
